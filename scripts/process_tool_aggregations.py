@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from stelae_lib.catalog.drift_log import append_drift_log
 from stelae_lib.catalog.store import load_catalog_store
 from stelae_lib.config_overlays import ensure_config_home_scaffold, require_home_path, runtime_path, write_json
 from stelae_lib.integrator.tool_aggregations import ToolAggregationConfig, validate_aggregation_schema
@@ -23,7 +24,6 @@ from stelae_lib.integrator.tool_overrides import ToolOverridesStore
 
 DEFAULT_SUCCESS_THRESHOLD = int(os.getenv("SCHEMA_SUCCESS_THRESHOLD", os.getenv("STELAE_SCHEMA_SUCCESS_THRESHOLD", "2")))
 DEFAULT_STABLE_PRUNE_THRESHOLD = int(os.getenv("STELAE_SCHEMA_STABLE_RETENTION", "10"))
-DEFAULT_DRIFT_LOG_MAX = int(os.getenv("STELAE_DRIFT_LOG_MAX", "200"))
 
 
 class DescriptorLoadError(RuntimeError):
@@ -218,17 +218,6 @@ def _extract_live_tools(live_catalog_path: Path) -> set[str]:
             if isinstance(server, str) and isinstance(tool, str):
                 tool_set.add(f"{server}::{tool}")
     return tool_set
-
-
-def _append_drift_log(path: Path, summary: str) -> None:
-    lines: list[str] = []
-    if path.exists():
-        lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    timestamp = datetime.now(timezone.utc).isoformat()
-    lines.append(f"{timestamp} {summary}")
-    if DEFAULT_DRIFT_LOG_MAX and len(lines) > DEFAULT_DRIFT_LOG_MAX:
-        lines = lines[-DEFAULT_DRIFT_LOG_MAX :]
-    write_json(path, lines)
 
 
 def _load_schema_status(path: Path) -> dict[str, Any]:
@@ -473,6 +462,7 @@ def main() -> None:
     )
     changed = config.apply_overrides(store)
 
+    verification_errors: list[str] = []
     descriptor_index: dict[tuple[str, str], dict[str, Any]] | None = None
     descriptor_source = "live_descriptors"
     descriptor_warning: str | None = None
@@ -509,7 +499,6 @@ def main() -> None:
     if not live_catalog_exists and descriptor_source == "live_descriptors":
         drift_missing = intended_tools
 
-    verification_errors: list[str] = []
     if args.verify:
         missing_refs = _find_missing_descriptors(config, descriptor_index)
         if missing_refs:
@@ -572,7 +561,7 @@ def main() -> None:
             summary_parts.append(f"missing={sorted(drift_missing)}")
         if drift_extra:
             summary_parts.append(f"extra={sorted(drift_extra)}")
-        _append_drift_log(drift_log_path, "; ".join(summary_parts))
+        append_drift_log(drift_log_path, "; ".join(summary_parts))
 
     if descriptor_source == "live_descriptors":
         _update_schema_status(schema_status_path, descriptor_index, failed_tools=drift_missing)
