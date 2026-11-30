@@ -8,12 +8,16 @@ import subprocess
 import sys
 import time
 import urllib.request
+from contextlib import closing
+from http import HTTPStatus
+from http.client import HTTPConnection
 from pathlib import Path
 
 PUBLIC = os.environ.get("PUBLIC_BASE_URL", "https://mcp.infotopology.xyz").rstrip("/")
 INTERVAL = int(os.environ.get("WATCH_INTERVAL", "60"))
 THRESH = int(os.environ.get("FAIL_THRESHOLD", "3"))
 CLOUD_FLARE_PM2 = os.environ.get("CF_PM2_NAME", "cloudflared")
+CF_METRICS_PORT = int(os.environ.get("CF_METRICS_PORT") or "0")
 ROOT = Path(__file__).resolve().parents[1]
 PM2_ECOSYSTEM = Path(os.environ.get("PM2_ECOSYSTEM", str(ROOT / "ecosystem.config.js")))
 
@@ -32,7 +36,14 @@ def post_json(url, payload, timeout=12):
         return json.loads(body.decode("utf-8"))
 
 
-def ok():
+def ok() -> bool:
+    if CF_METRICS_PORT:
+        # Access should deny the watchdog's anonymous public request.
+        with closing(HTTPConnection("127.0.0.1", CF_METRICS_PORT, timeout=12)) as connection:
+            connection.request("GET", "/ready")
+            with connection.getresponse() as response:
+                return response.status == HTTPStatus.OK
+
     # JSON-RPC initialize is a cheap sanity check
     payload = {
         "jsonrpc": "2.0",
@@ -118,8 +129,9 @@ def restart_cloudflared():
 
 def main():
     fails = 0
+    target = f"http://127.0.0.1:{CF_METRICS_PORT}/ready" if CF_METRICS_PORT else f"{PUBLIC}/mcp"
     print(
-        f"watchdog: watching {PUBLIC}/mcp every {INTERVAL}s; threshold={THRESH}",
+        f"watchdog: watching {target} every {INTERVAL}s; threshold={THRESH}",
         flush=True,
     )
     while True:

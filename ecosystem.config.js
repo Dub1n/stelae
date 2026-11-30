@@ -98,7 +98,9 @@ module.exports = {
         PUBLIC_BASE_URL: process.env.PUBLIC_BASE_URL || "https://mcp.infotopology.xyz",
         WATCH_INTERVAL: process.env.WATCH_INTERVAL || "60",
         FAIL_THRESHOLD: process.env.FAIL_THRESHOLD || "3",
-        CF_PM2_NAME: "cloudflared"
+        CF_PM2_NAME: "cloudflared",
+        CF_CONF,
+        CF_METRICS_PORT: process.env.CF_METRICS_PORT || ""
       },
       autorestart: true,
       max_restarts: 10,
