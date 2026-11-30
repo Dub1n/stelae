@@ -10,20 +10,34 @@ stdin (and mirrored in STELAE_TOOL_ARGS) so scripts can inspect them easily.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import subprocess
+import sys
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Tuple
+from typing import Any, Awaitable, Callable, Dict, Iterable, List, Tuple
 
+from anyio import to_thread
 from mcp.server import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.fastmcp.utilities.func_metadata import FuncMetadata
+from pydantic import JsonValue, TypeAdapter, ValidationError
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 from stelae_lib.catalog_defaults import DEFAULT_CUSTOM_TOOLS
 from stelae_lib.config_overlays import config_home, require_home_path, write_json
+
 DEFAULT_FILENAME = "custom_tools.json"
 LEGACY_OVERLAY = "custom_tools.local.json"
 
 DEFAULT_INPUT_MODE = "json"  # json (stdin+env) or none
+logger = logging.getLogger(__name__)
+_JSON_OBJECT = TypeAdapter(dict[str, JsonValue])
 
 app = FastMCP(
     name="stelae-custom",
@@ -41,6 +55,7 @@ class ToolSpec:
     env: Dict[str, str]
     timeout: float | None
     input_mode: str
+    input_schema: dict[str, JsonValue] | None = None
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ToolSpec":
@@ -61,26 +76,35 @@ class ToolSpec:
             raise ValueError("Tool name cannot be empty")
         if not command:
             raise ValueError(f"Tool {name} is missing a command")
-        return cls(name, description, command, args, cwd, env, timeout, input_mode)
+        schema = data.get("inputSchema")
+        if schema is not None:
+            schema = _JSON_OBJECT.validate_python(schema)
+            if schema.get("type") != "object" or input_mode != "json":
+                raise ValueError("inputSchema requires an object schema and JSON input")
+        return cls(name, description, command, args, cwd, env, timeout, input_mode, schema)
 
-    def run(self, arguments: Dict[str, Any]) -> str:
+    def run(self, arguments: Dict[str, Any], *, private: bool = False) -> str:
         payload = json.dumps(arguments or {}, ensure_ascii=False)
         env = os.environ.copy()
         env.update(self.env)
-        env["STELAE_TOOL_ARGS"] = payload
+        if private:
+            env.pop("STELAE_TOOL_ARGS", None)
+        else:
+            env["STELAE_TOOL_ARGS"] = payload
         stdin_data = payload if self.input_mode == "json" else None
         proc = subprocess.run(
             [self.command, *self.args],
             input=stdin_data,
             text=True,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL if private else subprocess.PIPE,
             cwd=self.cwd,
             env=env,
             timeout=self.timeout,
             check=False,
         )
         if proc.returncode != 0:
-            snippet = proc.stderr.strip() or proc.stdout.strip()
+            snippet = "" if private else proc.stderr.strip() or proc.stdout.strip()
             raise RuntimeError(
                 f"{self.name} exited with {proc.returncode}: {snippet or 'no output'}"
             )
@@ -107,7 +131,45 @@ def _load_specs() -> Tuple[Path, List[ToolSpec]]:
 
 def _register_tools(specs: Iterable[ToolSpec]) -> None:
     for spec in specs:
-        app.tool(name=spec.name, description=spec.description)(_make_runner(spec))
+        if spec.input_schema is None:
+            app.tool(name=spec.name, description=spec.description)(_make_runner(spec))
+            continue
+        app.tool(name=spec.name, description=spec.description)(_make_json_runner(spec))
+        tool = app._tool_manager.get_tool(spec.name)
+        if tool is None:
+            raise ToolError(f"Could not register command tool {spec.name}")
+        tool.parameters = spec.input_schema
+        metadata = tool.fn_metadata
+        tool.fn_metadata = _CommandMetadata(
+            arg_model=metadata.arg_model,
+            output_schema=metadata.output_schema,
+            output_model=metadata.output_model,
+            wrap_output=metadata.wrap_output,
+        )
+
+
+class _CommandMetadata(FuncMetadata):
+    """The configured command validates its own flat JSON object."""
+
+    async def call_fn_with_arg_validation(
+        self,
+        fn: Callable[..., Awaitable[dict[str, JsonValue]]],
+        fn_is_async: bool,
+        arguments_to_validate: dict[str, JsonValue],
+        arguments_to_pass_directly: dict[str, JsonValue] | None,
+    ) -> dict[str, JsonValue]:
+        return await fn(arguments_to_validate)
+
+
+def _make_json_runner(spec: ToolSpec) -> Callable[[dict[str, JsonValue]], Awaitable[dict[str, JsonValue]]]:
+    async def run(arguments: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        try:
+            output = await to_thread.run_sync(partial(spec.run, private=True), arguments)
+            return _JSON_OBJECT.validate_json(output)
+        except (OSError, subprocess.TimeoutExpired, RuntimeError, ValidationError):
+            raise ToolError("Configured command did not return a JSON object") from None
+
+    return run
 
 
 def _make_runner(spec: ToolSpec):
@@ -120,7 +182,7 @@ def _make_runner(spec: ToolSpec):
 def main() -> None:
     config_path, specs = _load_specs()
     if not specs:
-        app.logger.warning(
+        logger.warning(
             "No custom tools configured; edit %s to register commands", config_path
         )
     _register_tools(specs)
