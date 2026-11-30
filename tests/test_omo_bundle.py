@@ -1,0 +1,142 @@
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import pytest
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+from stelae_lib.catalog.store import load_catalog_store
+
+ROOT = Path(__file__).resolve().parents[1]
+OMO_TOOLS = {"omo_health", "omo_send_brief", "omo_get_result", "omo_wait"}
+
+
+@asynccontextmanager
+async def custom_mcp(config: Path, cwd: Path) -> AsyncIterator[ClientSession]:
+    params = StdioServerParameters(
+        command=sys.executable, args=[str(ROOT / "scripts/custom_tools_server.py")],
+        cwd=cwd,
+        env={
+            "STELAE_CONFIG_HOME": str(config),
+            "STELAE_STATE_HOME": str(config / "state"),
+            "STELAE_CUSTOM_TOOLS_CONFIG": str(config / "custom_tools.json"),
+        },
+    )
+    async with stdio_client(params) as (receive, send), ClientSession(receive, send) as session:
+        await session.initialize()
+        yield session
+
+
+def install_omo(config: Path) -> None:
+    env = {key: value for key, value in os.environ.items() if not key.startswith("STELAE_")}
+    env.update(STELAE_CONFIG_HOME=str(config), STELAE_STATE_HOME=str(config / "state"))
+    (config / ".env").touch()
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/install_stelae_bundle.py"), "--bundle", "bundles/omo", "--no-restart"],
+        cwd=config, env=env, check=False, timeout=30, capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
+async def test_omo_bundle_install_enables_native_tools_without_editing_user_config(tmp_path: Path) -> None:
+    config = tmp_path / "Stelae config"
+    config.mkdir()
+    project = tmp_path / "Advisory project"
+    project.mkdir()
+    async with custom_mcp(config, tmp_path) as session:
+        before = {tool.name for tool in (await session.list_tools()).tools}
+    assert not before & OMO_TOOLS
+    custom_file = config / "custom_tools.json"
+    user_config = custom_file.read_bytes()
+
+    install_omo(config)
+
+    assert custom_file.read_bytes() == user_config
+    installed = json.loads((config / "bundle_installs.json").read_text(encoding="utf-8"))
+    assert "bundle:omo:jobs" in installed["installs"]
+    overrides = load_catalog_store(config_base=config).tool_overrides["servers"]["custom"]["tools"]
+    assert overrides["omo_send_brief"]["annotations"]["idempotentHint"] is True
+    ticket = {"workspace": str(project), "request_id": "bundle-test-01"}
+    async with custom_mcp(config, tmp_path) as session:
+        tools = {tool.name: tool for tool in (await session.list_tools()).tools}
+        assert set(tools) == before | OMO_TOOLS
+        assert tools["omo_wait"].inputSchema["properties"]["timeout_seconds"]["maximum"] == 90
+        health = await session.call_tool("omo_health")
+        assert not health.isError and health.structuredContent["approval"] == "coordinator"
+        brief = {"brief": "Harmless advisory fixture.", **ticket}
+        result = await session.call_tool("omo_send_brief", brief)
+        assert not result.isError and result.structuredContent == {
+            "status": "queued", "duplicate": False, "request_id": ticket["request_id"],
+        }
+        retry = await session.call_tool("omo_send_brief", brief)
+        assert retry.structuredContent == result.structuredContent | {"duplicate": True}
+        conflict = await session.call_tool("omo_send_brief", brief | {"brief": "Changed advisory text."})
+        assert conflict.structuredContent == {"error": "request_conflict"}
+        status = await session.call_tool("omo_wait", ticket | {"timeout_seconds": 0})
+        assert status.structuredContent["status"] == "queued"
+        assert status.structuredContent["timed_out"] is True and status.structuredContent["cursor"]
+
+    shutil.rmtree(config / "bundles/omo")
+    async with custom_mcp(config, tmp_path) as session:
+        assert {tool.name for tool in (await session.list_tools()).tools} == before
+    assert list((config / "state").rglob("mailbox.sqlite")), "removing the bundle must not delete jobs"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
+async def test_installed_bundle_preserves_explicit_local_tool_by_name(tmp_path: Path) -> None:
+    config = tmp_path
+    local_health = {
+        "name": "omo_health",
+        "command": sys.executable,
+        "args": ["-c", "print('{\"status\":\"local-override\"}')"],
+        "inputSchema": {"type": "object", "properties": {}},
+    }
+    local = config / "custom_tools.json"
+    local.write_text(json.dumps({"tools": [local_health]}), encoding="utf-8")
+    install_omo(config)
+
+    async with custom_mcp(config, tmp_path) as session:
+        result = await session.call_tool("omo_health")
+        assert result.structuredContent == {"status": "local-override"}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
+async def test_direct_submit_uses_owner_policy_and_never_relaunches_a_duplicate(tmp_path: Path) -> None:
+    config = tmp_path / "config"
+    config.mkdir()
+    project = tmp_path / "project"
+    project.mkdir()
+    install_omo(config)
+    policy = config / "omo-dispatch.json"
+    policy.write_text(json.dumps({
+        "herdr_session": "test-not-running",
+        "herdr_workspace": "OmO fixture",
+        "profile_workspace": str(tmp_path / "missing-private-profile"),
+    }), encoding="utf-8")
+    policy.chmod(0o644)
+    brief = {"workspace": str(project), "request_id": "direct-test-01", "brief": "Harmless direct run."}
+    async with custom_mcp(config, tmp_path) as session:
+        unsafe = await session.call_tool("omo_send_brief", brief)
+        assert unsafe.structuredContent == {"error": "unsafe_direct_dispatch_policy"}
+        assert not list((config / "state").rglob("mailbox.sqlite"))
+
+        policy.chmod(0o600)
+        first = (await session.call_tool("omo_send_brief", brief)).structuredContent
+        assert first["status"] == "queued" and first["duplicate"] is False
+        assert first.get("error"), "a missing local profile must stop the automatic launch"
+        retry = (await session.call_tool("omo_send_brief", brief)).structuredContent
+        assert retry == first | {"duplicate": True}
+        changed = await session.call_tool("omo_send_brief", brief | {"no_tools": True})
+        assert changed.structuredContent == {"error": "request_conflict"}

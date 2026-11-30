@@ -1,0 +1,286 @@
+"""Offline launch, Herdr identity, native hook, and Slack fixtures."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+from argparse import Namespace
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from stelae_lib.config_overlays import config_home, state_home
+from stelae_lib.omo_jobs import herdr, mailbox, operator, slack
+from stelae_lib.omo_jobs.wait import wait
+
+
+@pytest.fixture
+def job(tmp_path, monkeypatch):
+    config_home.cache_clear()
+    state_home.cache_clear()
+    monkeypatch.setenv("STELAE_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("STELAE_STATE_HOME", str(tmp_path / "config" / "state"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for key in (*herdr.herdr_env(), slack.TOKEN_FILE_ENV, slack.CHANNEL_ENV):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(slack.http.client, "HTTPSConnection", lambda *a, **k: pytest.fail("network forbidden"))
+    profile = mailbox.workspace("oauth", enroll=True)
+    auth = profile / "agent" / "auth.json"
+    auth.write_text(json.dumps({operator.PROVIDER: {"type": "oauth"}}))
+    auth.chmod(0o600)
+    working = tmp_path / "reviewed directory"
+    working.mkdir()
+    yield mailbox.Ticket(workspace=str(working), request_id="review-123")
+    config_home.cache_clear()
+    state_home.cache_clear()
+
+
+def args(ticket, operation, **overrides):
+    fields = dict(operation=operation, workspace=ticket.workspace, request_id=ticket.request_id,
+                  profile_workspace="oauth", herdr_workspace="OmO", herdr_session=None,
+                  slack_token_file=None, slack_channel=None, no_tools=False)
+    return Namespace(**(fields | overrides))
+
+
+def submit(ticket, no_tools=False):
+    mailbox.submit(mailbox.Brief(**ticket.model_dump(), brief="Discuss the fixture result", no_tools=no_tools))
+    return mailbox.review(ticket)
+
+
+class HerdrFixture:
+    def __init__(self, count=0, exit_code=0):
+        self.workspaces = [{"workspace_id": f"workspace-{n}", "label": "OmO"} for n in range(count)]
+        self.focused = "coordinator"
+        self.commands = []
+        self.exit_code = exit_code
+        self.tabs = []
+        self.environments = []
+
+    def run(self, argv, *, env, **_):
+        self.environments.append(env)
+        command = argv[3:] if argv[1] == "--session" else argv[1:]
+        if command[:2] == ["workspace", "list"]:
+            result = {"workspaces": self.workspaces}
+        elif command[:2] == ["workspace", "create"]:
+            row = {"workspace_id": "workspace-0", "label": command[command.index("--label") + 1]}
+            self.workspaces.append(row)
+            result = {"workspace": row}
+        elif command[:2] == ["tab", "create"]:
+            row = {"tab_id": "tab-0", "label": command[command.index("--label") + 1]}
+            self.tabs.append(row)
+            result = {"tab": row, "root_pane": {"pane_id": "pane-0"}}
+        elif command[:2] == ["tab", "list"]:
+            result = {"tabs": self.tabs}
+        elif command[:2] == ["pane", "list"]:
+            result = {"panes": [{"tab_id": "tab-0", "pane_id": "pane-0"}]}
+        elif command[:2] == ["pane", "run"]:
+            self.commands.append((command[2], shlex.split(command[3])))
+            return subprocess.CompletedProcess(argv, self.exit_code, b"", b"")
+        else:
+            pytest.fail(f"unexpected Herdr operation {command[:2]}")
+        if command[1] == "create" and "--no-focus" not in command:
+            self.focused = command[0]
+        return subprocess.CompletedProcess(argv, 0, json.dumps({"result": result}).encode(), b"")
+
+
+def in_pane(monkeypatch, session="route-1", **overrides):
+    for key, val in (dict(HERDR_ENV="1", HERDR_SESSION=session, HERDR_PANE_ID="pane-0",
+                          HERDR_TAB_ID="tab-0", HERDR_WORKSPACE_ID="workspace-0") | overrides).items():
+        monkeypatch.setenv(key, val)
+
+
+class ExecCalled(Exception):
+    """Stop at the exec boundary without starting the real application."""
+
+
+def capture_exec(monkeypatch, tmp_path):
+    result = SimpleNamespace()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(operator, "_terminal", lambda: None)
+
+    def execve(binary, argv, env):
+        result.argv, result.env, result.cwd = argv, env, Path.cwd()
+        raise ExecCalled(binary)
+
+    monkeypatch.setattr(os, "execve", execve)
+    return result
+
+
+@pytest.mark.parametrize("direct,no_tools", [(True, False), (False, True)])
+def test_launch_creates_no_focus_workspace_and_consumes_one_exact_pane(job, tmp_path, monkeypatch, direct, no_tools):
+    fake = HerdrFixture()
+    approved, fingerprint = submit(job, no_tools)
+    if not direct:
+        in_pane(monkeypatch, HERDR_PANE_ID="caller-pane", HERDR_TAB_ID="caller-tab")
+        monkeypatch.setattr(operator, "review_for_approval", lambda _: (approved, fingerprint))
+    monkeypatch.setattr(herdr, "linux_binary", lambda name: f"/fixture/{name}")
+    monkeypatch.setattr(herdr.subprocess, "run", fake.run)
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-never-inherit")
+    if direct:
+        response = operator.launch_approved(args(job, "approve", herdr_session="route-1"), job, approved, fingerprint)
+        assert all("HERDR_ENV" not in env for env in fake.environments)
+    else:
+        response = operator.run(args(job, "approve"))
+    assert response["status"] == "approved"
+    assert [pane for pane, _ in fake.commands] == ["pane-0"]
+    assert fake.focused == "coordinator"
+    command = fake.commands[0][1]
+    assert str(herdr.SCRIPT) in command
+    assert f"STELAE_STATE_HOME={state_home()}" in command
+    assert not any("PYTHONPATH" in arg for arg in command)
+
+    output = capture_exec(monkeypatch, tmp_path)
+    in_pane(monkeypatch, HERDR_PANE_ID="wrong-pane")
+    with pytest.raises(mailbox.Refusal, match="herdr_identity_mismatch"):
+        operator.run(args(job, "run"))
+    in_pane(monkeypatch)
+    with pytest.raises(ExecCalled):
+        operator.run(args(job, "run"))
+    assert output.cwd == Path(job.workspace)
+    assert output.argv[output.argv.index("--permission-preset") + 1] == "auto"
+    assert output.argv[output.argv.index("--model") + 1] == operator.MODEL
+    assert "--no-model-fallback" in output.argv
+    assert "--tools" not in output.argv and "--permission" not in output.argv
+    assert ("--no-tools" in output.argv) == no_tools
+    assert output.argv[-1] == approved["brief"]
+    assert output.env["STELAE_OMO_PROMPT_HASH"] == hashlib.sha256(approved["brief"].encode()).hexdigest()
+    assert "OPENAI_API_KEY" not in output.env and "PYTHONPATH" not in output.env
+    with pytest.raises(mailbox.Refusal, match="herdr_identity_mismatch"):
+        operator.run(args(job, "run"))
+
+
+@pytest.mark.parametrize("count,exit_code,error,runs,status", [
+    (2, 0, "herdr_workspace_not_unique", 0, "queued"),
+    (1, 1, "herdr_command_not_acknowledged_do_not_redispatch", 1, "running"),
+])
+def test_launch_does_not_dispatch_again_after_refusal(job, monkeypatch, count, exit_code, error, runs, status):
+    fake = HerdrFixture(count, exit_code)
+    approved, fingerprint = submit(job)
+    monkeypatch.setattr(herdr, "linux_binary", lambda name: f"/fixture/{name}")
+    monkeypatch.setattr(herdr.subprocess, "run", fake.run)
+    for expected in (error, error if status == "queued" else "not_queued"):
+        with pytest.raises(mailbox.Refusal, match=expected):
+            operator.launch_approved(args(job, "approve", herdr_session="route-1"), job, approved, fingerprint)
+    assert len(fake.commands) == runs
+    assert mailbox.result(job)["status"] == status
+
+
+def test_event_rejects_unbound_turn_and_settles_without_a_second_notification(job, tmp_path, monkeypatch):
+    fake = HerdrFixture(count=1)
+    payload, fingerprint = submit(job)
+    monkeypatch.setattr(herdr, "linux_binary", lambda name: f"/fixture/{name}")
+    monkeypatch.setattr(herdr.subprocess, "run", fake.run)
+    token_file = tmp_path / "token"
+    token_file.write_text("xoxb-fixture-test-token\n")
+    token_file.chmod(0o600)
+    channel = "C0123456789"
+    sent = []
+
+    def send(token, body):
+        assert token == "xoxb-fixture-test-token"
+        sent.append(json.loads(body))
+        return 200, json.dumps({"ok": True, "channel": channel}).encode()
+
+    monkeypatch.setattr(slack, "_transport", send)
+    options = args(job, "approve", herdr_session="route-1", slack_token_file=token_file, slack_channel=channel)
+    operator.launch_approved(options, job, payload, fingerprint)
+    output = capture_exec(monkeypatch, tmp_path)
+    in_pane(monkeypatch)
+    with pytest.raises(ExecCalled):
+        operator.run(args(job, "run"))
+    for key in (slack.CHANNEL_ENV, slack.TOKEN_FILE_ENV):
+        monkeypatch.setenv(key, output.env[key])
+
+    def emit(phase, **changes):
+        event = dict(phase=phase, pane_id="pane-0", session_id="agent-session", input_id="original",
+                     initial_turn=0, token=output.env["STELAE_OMO_TOKEN"]) | changes
+        monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(json.dumps(event).encode())))
+        return operator.run(args(job, "event", workspace=output.env["STELAE_OMO_TARGET"]))
+
+    assert emit("bind") == {"emitted": True}
+    for wrong in ({"initial_turn": 1}, {"session_id": "other"}, {"input_id": "other"}, {"pane_id": "other"}):
+        with pytest.raises(mailbox.Refusal, match="native_identity_mismatch"):
+            emit("settled", text="wrong result", **wrong)
+    assert emit("progress", text="preliminary") == {"emitted": True}
+    assert emit("settled", text="result token=xoxb-not-for-slack") == {"emitted": True, "relay": "sent"}
+    assert emit("settled", text="ignore duplicate") == {"emitted": False}
+    result = wait(mailbox.Wait(**job.model_dump(), timeout_seconds=0))
+    assert result["output"] == "result [redacted]"
+    assert [m["text"] for m in result["messages"]] == ["preliminary"]
+    assert sent == [{"channel": channel, "text": f"OMO_JOB_FINISHED {job.request_id} complete",
+                     "parse": "none", "unfurl_links": False, "unfurl_media": False}]
+
+
+@pytest.mark.parametrize("exit_code,status", [(0, "complete"), (9, "failed")])
+def test_headless_terminal_review_settles_by_exit(job, tmp_path, monkeypatch, exit_code, status):
+    submit(job)
+    fake = tmp_path / "runner"
+    fake.write_text(f"""#!{sys.executable}
+import json, os, sys
+if os.getcwd() != {job.workspace!r} or "OPENAI_API_KEY" in os.environ:
+    sys.exit(7)
+assert sys.stdin.read() == "Discuss the fixture result"
+print(json.dumps({{"type":"message_end","message":{{"role":"assistant","stopReason":"stop",
+      "content":[{{"type":"text","text":"runner fixture"}}]}}}}))
+sys.exit({exit_code})
+""")
+    fake.chmod(0o700)
+    monkeypatch.setattr(herdr, "linux_binary", lambda name: str(fake) if name == "omo" else pytest.fail(name))
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-never-inherit")
+    with pytest.raises(mailbox.Refusal, match="local_terminal_required"):
+        operator.run(args(job, "headless"))
+    assert mailbox.result(job)["status"] == "queued"
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _prompt: job.request_id)
+    assert operator.run(args(job, "headless"))["status"] == status
+    result = mailbox.result(job)
+    assert result["status"] == status
+    assert result.get("output") == ("runner fixture" if exit_code == 0 else None)
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Bun is required to run the native hook fixture")
+@pytest.mark.parametrize("tool_turn", ["stop", "toolUse"])
+def test_hook_commits_original_input_through_tool_continuations_from_foreign_cwd(job, tmp_path, monkeypatch, tool_turn):
+    approved, fingerprint = submit(job)
+    fake = HerdrFixture(count=1)
+    with monkeypatch.context() as patch:
+        patch.setattr(herdr, "linux_binary", lambda name: f"/fixture/{name}")
+        patch.setattr(herdr.subprocess, "run", fake.run)
+        operator.launch_approved(args(job, "approve", herdr_session="route-1"), job, approved, fingerprint)
+        output = capture_exec(patch, tmp_path)
+        in_pane(patch)
+        with pytest.raises(ExecCalled):
+            operator.run(args(job, "run"))
+    hook = tmp_path / "simulate.ts"
+    hook.write_text(f"""import extension from {json.dumps(str(operator.HOOK))};
+const handlers = new Map();
+extension({{ on: (name, run) => handlers.set(name, run) }});
+const ctx = {{ sessionManager: {{ getSessionId: () => "real-session" }} }};
+const fire = (name, event) => handlers.get(name)(event, ctx);
+const assistant = (text, stopReason="stop") => ({{role:"assistant",stopReason,content:[{{type:"text",text}}]}});
+fire("session_start", {{reason:"startup"}});
+fire("input", {{text:{json.dumps(output.argv[-1])},inputId:"first"}});
+fire("before_agent_start", {{prompt:{json.dumps(output.argv[-1])},trigger:"prompt"}});
+fire("turn_start", {{turnIndex:0}});
+const toolTurn = {json.dumps(tool_turn)};
+fire("turn_end", {{turnIndex:0,message:assistant(toolTurn === "stop" ? "approved result" : "preliminary",toolTurn)}});
+if (toolTurn === "toolUse") {{
+  fire("turn_start", {{turnIndex:1}});
+  fire("turn_end", {{turnIndex:1,message:assistant("approved result")}});
+}}
+fire("turn_start", {{turnIndex:2}});
+fire("turn_end", {{turnIndex:2,message:assistant("unrelated later turn")}});
+fire("agent_settled", {{}});
+""")
+    checked = subprocess.run([shutil.which("bun"), str(hook)], cwd=tmp_path, env=output.env,
+                             capture_output=True, text=True, timeout=15, check=False)
+    assert checked.returncode == 0, checked.stderr
+    assert mailbox.result(job)["output"] == "approved result"

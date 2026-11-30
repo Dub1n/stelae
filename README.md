@@ -10,7 +10,7 @@ Stelae turns a local WSL workspace into a single MCP endpoint that desktop agent
 
 - One HTTP/SSE endpoint (the `Dub1n/mcp-proxy` fork) that aggregates filesystem, ripgrep, shell, memory, fetch, and catalog-driven custom tools.
 - FastMCP bridge (`scripts/stelae_streamable_mcp.py`) keeps stdio clients in sync with the proxy catalog and falls back to `search`/`fetch` when the proxy is down.
-- Starter bundle installs developer-friendly MCP servers without polluting tracked configs; additional bundles drop into `${STELAE_CONFIG_HOME}/bundles/`, and upcoming releases will ship each bundle as a single portable folder that you can drop into the config home to load custom tools + servers without duplicate overlays.
+- The starter bundle installs developer-friendly MCP servers without polluting tracked configs. Optional bundles can supply custom tool templates as well as server registrations.
 - Built-in `manage_stelae` MCP tool drives discovery, install, removal, and restarts entirely through MCP requests, so you can add servers surfaced by 1mcp without touching files or shell scripts.
 - Declarative overrides and aggregation fragments let you rename tools, tweak descriptions and schemas, hide duplicates, and wrap any downstream toolset into a single curated call so the catalog stays concise.
 - Managed render/restart flow (`make render-proxy`, `scripts/run_restart_stelae.sh`) keeps runtime artifacts under `${STELAE_STATE_HOME}` and verifies catalog drift.
@@ -45,6 +45,9 @@ source ~/.nvm/nvm.sh && make up           # start pm2 services
 ```
 
 Install optional MCP suites at any time with `python scripts/install_stelae_bundle.py`.
+For OmO worker jobs, see the opt-in [OmO bundle](bundles/omo/README.md).
+It supports local approval or one-time-enabled direct dispatch. Herdr is
+only needed to open interactive tabs.
 
 ### Validate
 

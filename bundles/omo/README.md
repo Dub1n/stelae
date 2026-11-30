@@ -1,0 +1,124 @@
+# OmO worker jobs
+
+This opt-in bundle exposes four tools through Stelae's existing custom command
+server. It does not install OmO, start a separate MCP server, or change an
+existing tunnel.
+
+| Tool | Behavior |
+| --- | --- |
+| `omo_health` | Report whether the OmO and Herdr executables are available. Does not inspect accounts or credentials. |
+| `omo_send_brief` | Submit a brief and start one worker if direct dispatch is enabled; otherwise queue it for local approval. An identical retry does not create another job. Reusing the ID with a changed brief or tool mode is rejected. |
+| `omo_get_result` | Read a known job's status and up to 4 KiB of result text. |
+| `omo_wait` | Wait up to 90 seconds, returning early at completion. Returns a bounded batch of buffered messages and a cursor for the next wait. |
+
+## Install and activate
+
+From a Stelae checkout with its normal Python environment and configuration:
+
+```sh
+python scripts/install_stelae_bundle.py --bundle bundles/omo --no-restart
+```
+
+Then use the normal Stelae catalog render and **proxy-only** restart workflow,
+and refresh the client's tool list. For PM2, `make restart-proxy` renders the
+catalog and restarts the proxy, not the connector. If these tool names already
+exist in your local `custom_tools.json`, those entries still take precedence.
+Do not remove a working local registration or switch a live client until you
+have verified the replacement.
+
+The installer copies `catalog.json`, `install.json`, and the command template
+to `${STELAE_CONFIG_HOME}/bundles/omo`. No credential, machine-specific path,
+or live overlay goes in Git. To disable the bundle, remove the **installed**
+`bundles/omo` directory from the config home and repeat the render and reload.
+Leave the job and profile state alone if you want to retain it.
+
+**90-second waits over HTTP:** The tool supports up to 90 seconds, but both
+the Stelae proxy and the client must allow the request to stay open long enough.
+With a proxy build that supports per-downstream `dispatchTimeoutSeconds`, merge
+this into your local proxy template overlay, then rerender:
+
+```json
+{"mcpServers": {"custom": {"options": {"dispatchTimeoutSeconds": 100}}}}
+```
+
+The proxy change is maintained in the separate `mcp-proxy` checkout, not in
+this bundle. On a stock proxy with a 30-second dispatch limit, explicitly
+request a shorter wait such as `timeout_seconds: 20`.
+
+## Submit and retrieve
+
+Use an existing absolute directory or a `~/` path for `workspace`. Optional
+aliases live in the owner-only `omo-workspaces.json` in the config home,
+as a JSON object such as `{"project": "~/work/project"}`. Use the same
+workspace selection and request ID when resuming a wait cursor. Approval
+checks the exact stored text and the canonical directory before any launch.
+
+**OmO is required only to sign in and run jobs.** Queue, status,
+and result lookup use the private mailbox and do not launch it. Before the
+first run, sign in with the bundle's dedicated OmO profile:
+
+```sh
+python scripts/omo_jobs.py login "$HOME/work/project"
+```
+
+The runner uses the `chatgpt-subscription` OAuth profile with GPT-6.2 Sol and
+model fallback disabled. It does not load the operator's ordinary OmO
+extensions, project instructions, or API-key environment. Use the same Stelae
+config and state homes for the commands below as the custom server.
+Installing the bundle does not import existing profiles, mailboxes or credentials.
+
+### Start a worker directly from MCP
+
+**Herdr is required for direct dispatch.** Copy `dispatch.example.json` to
+`${STELAE_CONFIG_HOME}/omo-dispatch.json`, set its permissions to `0600`,
+and set the profile and exact name of an already running local Herdr session
+(`herdr session list` shows session names). The named Herdr workspace (default
+`OmO`) is created unfocused if absent. Duplicate matching names are refused.
+A single `omo_send_brief` call now starts a worker for that request, without
+typing a confirmation in Herdr. Identical retries never start a second worker.
+Remove the owner policy file to revert new submissions to queue-only.
+Jobs in the same project run one at a time. If a worker is busy, the next
+request stays queued; repeat that exact request after the active job finishes.
+If a launch is uncertain, look up the existing request. A ticket that has
+already been claimed will never launch again on retry.
+
+Direct dispatch doesn't require a project allowlist or per-job approval.
+Workers use OmO's `auto` permission preset: ordinary in-project work can
+proceed, while unusual actions can still prompt through OmO. These checks
+are not OS sandboxing. Only enable direct dispatch on a trusted, protected
+Stelae endpoint. It does not change Stelae's other tools or loopback binding.
+
+To disable all tools for one job, pass `"no_tools": true` to
+`omo_send_brief`. Tools are enabled when this option is omitted.
+
+### Keep local approval instead
+
+Without a direct-dispatch policy, run the approval command from a Herdr
+terminal for an interactive job:
+
+```sh
+python scripts/omo_jobs.py --profile-workspace "$HOME/work/project" \
+  approve "$HOME/work/project" request-0001
+```
+
+Review the brief and type its ID only if you approve it. OmO opens in a new
+unfocused tab in the named workspace; use `--herdr-workspace` to choose a
+different name. The first reply settles the job without closing the pane.
+For a local terminal without Herdr, use `headless` instead of `approve`;
+the job settles on process exit. To opt out of tools at local approval,
+pass `--no-tools` before `approve` or `headless`.
+
+**Slack is optional.** For status-only completion notices, pass
+`--slack-token-file` and `--slack-channel` before `approve` or `headless`.
+For direct dispatch, set `slack_token_file` and `slack_channel` in the
+owner policy instead. Use an existing bot's owner-only `0600` token file
+and the destination channel ID. The relay sends only the request ID and terminal state, not the
+brief or result, with one delivery attempt per job. An uncertain send is not
+automatically retried. No MCP completion events or automatic wake mechanism
+are exposed by the bundle.
+
+For remote use, put the MCP endpoint behind an access policy you control.
+Installation makes the four tools available to all callers allowed through
+that endpoint; local approval or the owner policy controls launch, not who
+can read results.
+Never put secrets in a brief or make this bundle available anonymously.

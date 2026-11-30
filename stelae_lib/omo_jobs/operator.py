@@ -1,0 +1,230 @@
+"""Portable local OmO approval, login, and policy-admitted launch."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shlex
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Final, Literal, NoReturn, NotRequired, TypedDict
+
+from stelae_lib.config_overlays import config_home, state_home
+
+from . import completion, herdr, slack
+from .directories import directory, profile
+from .mailbox import Approval, Refusal, Ticket, claim_in, mailbox, review, settle, workspace
+from .runner_events import RunnerEvents
+from .runtime import collect, profile_env, review_for_approval
+from .wait import publish
+
+PROVIDER: Final = "chatgpt-subscription"
+MODEL: Final = f"{PROVIDER}/gpt-6.2-sol"
+HOOK: Final = Path(__file__).resolve().with_name("settled.ts")
+AGENT_FLAGS: Final = (
+    "--offline", "--no-session", "--no-extensions", "--no-skills",
+    "--no-prompt-templates", "--no-themes", "--no-context-files", "--no-approve",
+    "--provider", PROVIDER, "--model", MODEL, "--models", MODEL, "--no-model-fallback",
+    "--permission-preset", "auto",
+)
+_AUTH_BYTES: Final = 65_536
+
+
+class LaunchResult(TypedDict):
+    status: Literal["approved"]
+    request_id: str
+    consumer: Literal["herdr"]
+
+
+class HeadlessResult(TypedDict):
+    status: slack.Terminal
+    request_id: str
+    relay: str
+    error: NotRequired[str]
+
+
+def _agent_flags(*, no_tools: bool) -> list[str]:
+    return [*AGENT_FLAGS, *(("--no-tools",) if no_tools else ())]
+
+
+def _terminal() -> None:
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise Refusal("local_terminal_required")
+
+
+def _stelae_env() -> dict[str, str]:
+    return {"STELAE_CONFIG_HOME": str(config_home().resolve(strict=True)),
+            "STELAE_STATE_HOME": str(state_home().resolve(strict=True))}
+
+
+def _agent_env(target: Path) -> dict[str, str]:
+    return {**profile_env(target), "PATH": herdr.LINUX_PATH}
+
+
+def _profile(selection: str | None) -> Path:
+    if not selection:
+        raise Refusal("omo_profile_required")
+    target = workspace(selection)
+    if os.path.lexists(target / "agent" / "mcp.json"):
+        raise Refusal("omo_profile_contains_mcp_config")
+    try:
+        fd = os.open(target / "agent" / "auth.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as source:
+            info = os.fstat(source.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+                    or info.st_mode & 0o077 or info.st_size > _AUTH_BYTES):
+                raise Refusal("omo_subscription_profile_unsafe")
+            raw = source.read(_AUTH_BYTES + 1)
+        if len(raw) > _AUTH_BYTES:
+            raise Refusal("omo_subscription_profile_unsafe")
+        auth = json.loads(raw)
+    except (OSError, ValueError, RecursionError):
+        raise Refusal("omo_subscription_profile_missing") from None
+    if (not isinstance(auth, dict) or set(auth) != {PROVIDER}
+            or not isinstance(auth[PROVIDER], dict) or auth[PROVIDER].get("type") != "oauth"):
+        raise Refusal("omo_subscription_oauth_required")
+    return target.resolve(strict=True)
+
+
+def _login(selection: str) -> NoReturn:
+    _terminal()
+    binary = herdr.linux_binary("omo")
+    selected = directory(selection)
+    target = workspace(selection) if selected is None else profile(selected, create=True)
+    if os.path.lexists(target / "agent" / "mcp.json"):
+        raise Refusal("omo_profile_contains_mcp_config")
+    env = _agent_env(target)
+    env["TERM"] = os.environ.get("TERM", "xterm-256color")
+    os.chdir(target / "workspace")
+    os.execve(binary, [binary, *_agent_flags(no_tools=True)], env)
+
+
+def launch_approved(args: argparse.Namespace, ticket: Ticket, payload: Approval, fingerprint: str) -> LaunchResult:
+    """Use only after local review or the caller's explicitly configured owner policy.
+
+    A named session selects noninteractive Herdr dispatch. Routing arguments come
+    from the local operator or owner policy, not from the job request.
+    """
+    target = workspace(ticket.workspace).resolve(strict=True)
+    if review(ticket) != (payload, fingerprint) or workspace(ticket.workspace).resolve(strict=True) != target:
+        raise Refusal("approval_mismatch")
+    selection = args.profile_workspace
+    subscription = _profile(selection)
+    recipient = slack.destination(args.slack_token_file, getattr(args, "slack_channel", None))
+    route = herdr.Route(args.herdr_workspace, getattr(args, "herdr_session", None))
+    binary = os.path.abspath(sys.executable)  # Keep the venv interpreter path, not its symlink target.
+    env = {"PATH": herdr.LINUX_PATH, **_stelae_env()}
+    assignments = [f"{key}={value}" for key, value in env.items()]
+    command = shlex.join(["exec", "/usr/bin/env", *assignments, binary, "-E", str(herdr.SCRIPT),
+                          "--profile-workspace", selection, "run", ticket.workspace, ticket.request_id])
+    approved = herdr.Dispatch(ticket, payload, fingerprint, route, subscription,
+                              str(recipient.path) if recipient else None,
+                              recipient.channel if recipient else None,
+                              bool(payload.get("no_tools") or getattr(args, "no_tools", False)))
+    herdr.dispatch(target, approved, command)
+    return {"status": "approved", "request_id": ticket.request_id, "consumer": "herdr"}
+
+
+def _run_tui(args: argparse.Namespace, ticket: Ticket) -> NoReturn:
+    _terminal()
+    herdr.managed()
+    binary = herdr.linux_binary("omo")
+    target = workspace(ticket.workspace).resolve(strict=True)
+    subscription = _profile(args.profile_workspace)
+    launch = herdr.start(target, ticket, subscription)
+    if launch.payload is None:
+        raise Refusal("herdr_identity_mismatch")
+    prompt = launch.payload["brief"]
+    env = {**_agent_env(subscription), **herdr.herdr_env(), **_stelae_env()}
+    env.update(TERM=os.environ.get("TERM", "xterm-256color"),
+               STELAE_OMO_PYTHON=os.path.abspath(sys.executable), STELAE_OMO_SCRIPT=str(herdr.SCRIPT),
+               STELAE_OMO_TARGET=str(target), STELAE_OMO_REQUEST=ticket.request_id, STELAE_OMO_TOKEN=launch.token,
+               STELAE_OMO_PROMPT_HASH=hashlib.sha256(prompt.encode()).hexdigest())
+    if launch.slack_file is not None and launch.slack_channel is not None:
+        env.update({slack.TOKEN_FILE_ENV: launch.slack_file, slack.CHANNEL_ENV: launch.slack_channel})
+    flags = _agent_flags(no_tools=launch.no_tools)
+    os.execve(binary, [binary, *flags, "-e", str(HOOK), "--", prompt], env)
+
+
+@dataclass(frozen=True, slots=True)
+class HeadlessJob:
+    ticket: Ticket
+    payload: Approval
+    target: Path
+    subscription: Path
+    no_tools: bool
+
+
+def _collect_headless(binary: str, job: HeadlessJob) -> bytes:
+    flags = _agent_flags(no_tools=job.no_tools)
+    runner = RunnerEvents(lambda text: publish(job.ticket, "message", text, target=job.target))
+    with herdr.approved_directory(job.payload) as cwd, tempfile.TemporaryFile() as stdin:
+        stdin.write(job.payload["brief"].encode())
+        stdin.seek(0)
+        with subprocess.Popen(
+            [binary, *flags, "--print", "--mode", "json", "-"],
+            cwd=f"/proc/self/fd/{cwd}", pass_fds=(cwd,), env=_agent_env(job.subscription),
+            stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
+        ) as process:
+            if process.stdout is None:
+                raise Refusal("omo_failed")
+            return collect(process, process.stdout.fileno(), runner)
+
+
+def _headless(args: argparse.Namespace, ticket: Ticket) -> HeadlessResult:
+    target = workspace(ticket.workspace).resolve(strict=True)
+    payload, fingerprint = review_for_approval(ticket)
+    if workspace(ticket.workspace).resolve(strict=True) != target:
+        raise Refusal("approval_mismatch")
+    subscription = _profile(args.profile_workspace)
+    recipient = slack.destination(args.slack_token_file, getattr(args, "slack_channel", None))
+    binary = herdr.linux_binary("omo")
+    no_tools = bool(payload.get("no_tools") or getattr(args, "no_tools", False))
+    with mailbox(target) as conn:
+        claim_in(conn, ticket, fingerprint)
+    output = None
+    error = "omo_empty_result"
+    try:
+        captured = _collect_headless(binary, HeadlessJob(ticket, payload, target, subscription, no_tools))
+        if captured.strip():
+            output = captured
+    except Refusal as refusal:
+        error = refusal.code
+    except (OSError, sqlite3.Error, subprocess.TimeoutExpired):
+        error = "local_operation_failed"
+    settle(ticket, output, target=target)
+    status: slack.Terminal = "complete" if output is not None else "failed"
+    response = HeadlessResult(status=status, request_id=ticket.request_id,
+                              relay=slack.notify(slack.Delivery(ticket, target, status), recipient))
+    if output is None:
+        response["error"] = error
+    return response
+
+
+def run(args: argparse.Namespace) -> LaunchResult | HeadlessResult | completion.EventResult:
+    operation = args.operation
+    if args.slack_token_file is not None or getattr(args, "slack_channel", None) is not None:
+        if operation not in {"approve", "headless"}:
+            raise Refusal("slack_requires_local_approval")
+    if operation == "login":
+        _login(args.workspace)
+    ticket = Ticket(workspace=args.workspace, request_id=args.request_id)
+    match operation:
+        case "approve":
+            payload, fingerprint = review_for_approval(ticket)
+            return launch_approved(args, ticket, payload, fingerprint)
+        case "headless":
+            return _headless(args, ticket)
+        case "run":
+            _run_tui(args, ticket)
+        case "event":
+            return completion.commit_event(ticket, sys.stdin.buffer)
+        case _:
+            raise Refusal("invalid_arguments")

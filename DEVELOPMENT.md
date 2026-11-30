@@ -155,6 +155,37 @@ To add an aggregate:
 
 After editing `custom_tools.json`, rerun `make render-proxy` and restart PM2 so the manifest picks up the changes. Legacy `search`/`fetch` fallbacks stay disabled through config-home overrides.
 
+#### Installed command-tool bundles
+
+The custom server loads `custom_tools.template.json` from explicitly installed
+`${STELAE_CONFIG_HOME}/bundles/<name>/` directories. The installer copies these
+templates unchanged. On startup the custom server expands `{{PYTHON}}` and
+`{{STELAE_DIR}}` in command fields using the running interpreter and checkout.
+User-defined entries in `custom_tools.json` win by name; conflicting installed
+bundle entries otherwise fail startup instead of picking one silently.
+Templates do not read secrets from `.env` or interpolate arbitrary variables.
+
+A command with an object `inputSchema` receives the flat JSON object on stdin
+and is responsible for validating it. It returns a JSON object on stdout; the
+server exposes that as structured MCP content without mirroring the input in
+`STELAE_TOOL_ARGS` or exposing subprocess error output. Legacy command entries
+without `inputSchema` keep the existing behavior.
+
+The [OmO bundle](bundles/omo/README.md) is the native example. Its catalog
+adds annotations for the existing `custom` server; it does not add a backend
+to the proxy. `scripts/omo_jobs.py` is the shared CLI: the bundle registers
+only the `tool` subcommands, while `login`, `approve`, and `headless` stay
+local. The reusable code lives in `stelae_lib/omo_jobs`. The directory
+selection, exact brief and tool policy contribute to the private approval
+record. A local `0600` `omo-dispatch.json` opts in once to direct
+interactive launch in an explicitly selected Herdr session;
+its absence leaves submit queue-only. No tool request can supply its own
+Herdr session, profile, permission rules, or Slack credential. The explicit
+OmO hook is only used in the interactive path. Headless jobs use OmO's
+bounded JSON output and exit status, without Herdr.
+Slack completion is optional in both modes. See the bundle README for
+installation and the separate proxy timeout requirement.
+
 ## Discovery and Server Management
 
 ### Bootstrapping 1mcp

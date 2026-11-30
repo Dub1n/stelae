@@ -1,0 +1,64 @@
+{
+  "tools": [
+    {
+      "name": "omo_health",
+      "description": "Report local executable availability and approval mode without exposing account, session or credential details.",
+      "command": "{{PYTHON}}",
+      "args": ["-E", "{{STELAE_DIR}}/scripts/omo_jobs.py", "tool", "health"],
+      "timeout": 8,
+      "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+    },
+    {
+      "name": "omo_send_brief",
+      "description": "Submit one exact OmO brief. With owner-configured direct dispatch the worker starts immediately; otherwise the request queues for local approval. Use an existing workspace path or configured alias and reuse the request ID on retry.",
+      "command": "{{PYTHON}}",
+      "args": ["-E", "{{STELAE_DIR}}/scripts/omo_jobs.py", "tool", "send"],
+      "timeout": 25,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "workspace": {"type": "string", "minLength": 1, "maxLength": 4096},
+          "request_id": {"type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{7,63}$"},
+          "brief": {"type": "string", "minLength": 1, "maxLength": 4096},
+          "no_tools": {"type": "boolean", "default": false, "description": "Opt out of tools for this job."}
+        },
+        "required": ["workspace", "request_id", "brief"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "omo_get_result",
+      "description": "Read status and the bounded result for one known workspace and request ID. Does not list jobs or start work.",
+      "command": "{{PYTHON}}",
+      "args": ["-E", "{{STELAE_DIR}}/scripts/omo_jobs.py", "tool", "result"],
+      "timeout": 8,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "workspace": {"type": "string", "minLength": 1, "maxLength": 4096},
+          "request_id": {"type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{7,63}$"}
+        },
+        "required": ["workspace", "request_id"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "omo_wait",
+      "description": "Wait up to 90 seconds for one known request. Return early if it finishes and include a bounded batch of messages and a resumable cursor. This does not start or approve work.",
+      "command": "{{PYTHON}}",
+      "args": ["-E", "{{STELAE_DIR}}/scripts/omo_jobs.py", "tool", "wait"],
+      "timeout": 98,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "workspace": {"type": "string", "minLength": 1, "maxLength": 4096},
+          "request_id": {"type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{7,63}$"},
+          "timeout_seconds": {"type": "number", "minimum": 0, "maximum": 90, "default": 90},
+          "cursor": {"anyOf": [{"type": "string", "pattern": "^[a-f0-9]{32}:[0-9]{1,10}$"}, {"type": "null"}]}
+        },
+        "required": ["workspace", "request_id"],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

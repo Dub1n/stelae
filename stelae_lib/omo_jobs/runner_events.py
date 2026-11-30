@@ -1,0 +1,72 @@
+"""Project assistant text from runner JSONL without retaining raw events."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from typing import Final
+
+from .mailbox import MAX_BYTES
+from .wait import visible
+
+LINE_BYTES: Final = 65_536
+
+
+class RunnerEvents:
+    """Accumulate one bounded input line and the latest safe terminal output."""
+
+    def __init__(self, emit: Callable[[str], None]) -> None:
+        self.emit = emit
+        self.line = bytearray()
+        self.discarding = False
+        self.output = b""
+
+    def feed(self, chunk: bytes) -> None:
+        parts = chunk.split(b"\n")
+        for index, part in enumerate(parts):
+            ended = index < len(parts) - 1
+            if not self.discarding:
+                if len(self.line) + len(part) + int(ended) > LINE_BYTES:
+                    self.line.clear()
+                    self.output = b""
+                    self.discarding = True
+                else:
+                    self.line.extend(part)
+            if ended:
+                if not self.discarding:
+                    self.record(bytes(self.line))
+                self.line.clear()
+                self.discarding = False
+
+    def record(self, line: bytes) -> None:
+        if len(line) > LINE_BYTES:
+            self.output = b""
+            return
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            return
+        if not isinstance(event, dict):
+            return
+        message = event.get("message")
+        if event.get("type") == "message_update":
+            if isinstance(message, dict) and message.get("role") != "assistant":
+                return
+            update = event.get("assistantMessageEvent")
+            if isinstance(update, dict) and update.get("type") == "text_end" and isinstance(update.get("content"), str):
+                self.emit(visible(update["content"])[0])
+            return
+        if event.get("type") != "message_end" or not isinstance(message, dict) or message.get("role") != "assistant":
+            return
+        self.output = b""
+        if message.get("stopReason") not in ("stop", "length", "toolUse"):
+            return
+        content = message.get("content")
+        if not isinstance(content, list):
+            return
+        text = "\n".join(block["text"] for block in content if isinstance(block, dict)
+                         and block.get("type") == "text" and isinstance(block.get("text"), str))
+        text, clipped = visible(text)
+        # Preserve the byte-based settle contract even if clipping split a codepoint.
+        encoded = text.encode()
+        self.output = encoded.ljust(MAX_BYTES + 1, b" ") if clipped else encoded

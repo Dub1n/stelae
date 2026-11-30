@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Config-driven MCP server that exposes arbitrary scripts as tools.
 
-Each tool is defined in ${STELAE_CONFIG_HOME}/custom_tools.json (override via
-STELAE_CUSTOM_TOOLS_CONFIG). Every entry specifies the command to run plus
-optional args, cwd, env, and timeout. Tool arguments are forwarded as JSON via
-stdin (and mirrored in STELAE_TOOL_ARGS) so scripts can inspect them easily.
+Read user commands from ${STELAE_CONFIG_HOME}/custom_tools.json (override via
+STELAE_CUSTOM_TOOLS_CONFIG) and templates from explicitly installed bundles.
+Arguments are sent as JSON on stdin and, for legacy entries only, mirrored in
+STELAE_TOOL_ARGS.
 """
 
 from __future__ import annotations
@@ -31,6 +31,7 @@ if str(ROOT) not in sys.path:
 
 from stelae_lib.catalog_defaults import DEFAULT_CUSTOM_TOOLS
 from stelae_lib.config_overlays import config_home, require_home_path, write_json
+from stelae_lib.custom_tool_bundles import installed_tools
 
 DEFAULT_FILENAME = "custom_tools.json"
 LEGACY_OVERLAY = "custom_tools.local.json"
@@ -120,13 +121,25 @@ def _load_specs() -> Tuple[Path, List[ToolSpec]]:
         spec = json.loads(config_path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
         raise SystemExit(f"Invalid JSON in {config_path}: {exc}") from exc
-    tools = []
-    for entry in spec.get("tools", []):
-        try:
-            tools.append(ToolSpec.from_dict(entry))
-        except Exception as exc:
-            raise SystemExit(f"Invalid tool entry {entry!r}: {exc}") from exc
-    return config_path, tools
+    tools = [_tool_spec(entry) for entry in spec.get("tools", [])]
+    local_names = {tool.name for tool in tools}
+    bundled: dict[str, ToolSpec] = {}
+    variables = {"STELAE_DIR": str(ROOT), "PYTHON": sys.executable}
+    for entry in installed_tools(config_home(), variables):
+        tool = _tool_spec(entry)
+        if tool.name in local_names:
+            continue
+        if tool.name in bundled:
+            raise SystemExit(f"Duplicate custom tool in installed bundles: {tool.name}")
+        bundled[tool.name] = tool
+    return config_path, [*tools, *bundled.values()]
+
+
+def _tool_spec(entry: dict[str, JsonValue]) -> ToolSpec:
+    try:
+        return ToolSpec.from_dict(entry)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise SystemExit("Invalid custom tool entry") from None
 
 
 def _register_tools(specs: Iterable[ToolSpec]) -> None:

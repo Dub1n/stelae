@@ -1,0 +1,6 @@
+{
+  "schemaVersion": 1,
+  "installRefs": [
+    {"ref": "bundle:omo:jobs", "description": "OmO worker jobs provided by Stelae's native custom command server"}
+  ]
+}
