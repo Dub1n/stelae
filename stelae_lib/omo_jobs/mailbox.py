@@ -17,6 +17,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstra
 from .directories import ALIAS_PATTERN, DirectoryScope, directory, directory_scope, is_alias, profile, scope, state_root
 
 MAX_BYTES: Final = 4096
+RESULT_BYTES: Final = 8192  # Match the native settled hook's terminal capture budget.
 Alias = Annotated[str, StringConstraints(pattern=ALIAS_PATTERN)]
 RequestId = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{7,63}$")]
 
@@ -226,7 +227,7 @@ def result_in(conn: sqlite3.Connection, ticket: Ticket) -> Result:
         raise Refusal("unknown_request")
     response = Result(status=row[0], request_id=ticket.request_id)
     if row[0] == "complete":
-        response["output"], clipped = visible(row[1] or "")
+        response["output"], clipped = visible(row[1] or "", RESULT_BYTES)
         response["truncated"] = bool(row[2]) or clipped
     return response
 
@@ -306,13 +307,19 @@ def claim(ticket: Ticket, fingerprint: str | None = None) -> None:
 
 def settle(ticket: Ticket, output: bytes | None, *, target: Path | None = None,
            truncated: bool = False) -> None:
+    with mailbox(target if target is not None else workspace(ticket.workspace)) as conn:
+        settle_in(conn, ticket, output, truncated=truncated)
+
+
+def settle_in(conn: sqlite3.Connection, ticket: Ticket, output: bytes | None, *,
+              truncated: bool = False) -> bool:
     from .wait import visible
 
-    text, clipped = visible(output.decode("utf-8", errors="ignore")) if output is not None else (None, False)
-    with mailbox(target if target is not None else workspace(ticket.workspace)) as conn:
-        conn.execute(
-            "UPDATE jobs SET state=?, output=?, truncated=?, finished_at=CURRENT_TIMESTAMP "
-            "WHERE request_id=? AND state='running'",
-            ("failed" if text is None else "complete", text.strip() if text is not None else None,
-             truncated or clipped or (output is not None and len(output) > MAX_BYTES), ticket.request_id),
-        )
+    text, clipped = visible(output.decode("utf-8", errors="ignore"), RESULT_BYTES) if output is not None else (None, False)
+    changed = conn.execute(
+        "UPDATE jobs SET state=?, output=?, truncated=?, finished_at=STRFTIME('%Y-%m-%d %H:%M:%f','now') "
+        "WHERE request_id=? AND state='running'",
+        ("failed" if text is None else "complete", text.strip() if text is not None else None,
+         truncated or clipped or (output is not None and len(output) > RESULT_BYTES), ticket.request_id),
+    )
+    return changed.rowcount == 1

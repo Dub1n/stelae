@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -20,6 +21,15 @@ if str(ROOT) not in sys.path:
 from stelae_lib.omo_jobs import mailbox as jobs
 from stelae_lib.omo_jobs.dispatch_policy import load_dispatch_policy
 from stelae_lib.omo_jobs.wait import wait
+
+
+def _job_home() -> None:
+    for source, destination in (
+        ("STELAE_OMO_JOB_HOME", "STELAE_CONFIG_HOME"),
+        ("STELAE_OMO_JOB_STATE_HOME", "STELAE_STATE_HOME"),
+    ):
+        if value := os.environ.get(source):
+            os.environ[destination] = value
 
 
 def submit(brief: jobs.Brief) -> dict[str, object]:
@@ -38,6 +48,14 @@ def submit(brief: jobs.Brief) -> dict[str, object]:
         return receipt | launch
     except jobs.Refusal as error:
         current = jobs.result(brief)
+        if error.code == "workspace_subscription_required" and current["status"] == "queued":
+            from stelae_lib.omo_jobs.events import ALL_GLYPH_WORKSPACES, EVENT_NAME
+
+            return receipt | current | {
+                "error": error.code,
+                "subscription": {"name": EVENT_NAME, "arguments": {"scope": ALL_GLYPH_WORKSPACES}},
+                "next_action": "Set up the standing Glyph subscription from this Dot once, then retry this exact brief and request ID.",
+            }
         if current["status"] != "queued" and error.code in {"not_queued", "approval_mismatch"}:
             return receipt | current
         return receipt | current | {"error": error.code}
@@ -47,6 +65,10 @@ def tool(operation: str) -> dict[str, object]:
     raw = sys.stdin.buffer.read(32_769)
     if len(raw) > 32_768:
         raise jobs.Refusal("invalid_arguments")
+    if operation == "ack":
+        from stelae_lib.omo_jobs import events
+
+        return events.ack_tool(raw)
     args = jobs.MODELS[operation].model_validate_json(raw)
     match args:
         case jobs.Brief():
@@ -62,7 +84,7 @@ def tool(operation: str) -> dict[str, object]:
                 "herdr_available": shutil.which("herdr") is not None,
                 "approval": "coordinator",
                 "max_brief_bytes": jobs.MAX_BYTES,
-                "max_result_bytes": jobs.MAX_BYTES,
+                "max_result_bytes": jobs.RESULT_BYTES,
             }
         case _:
             raise jobs.Refusal("invalid_arguments")
@@ -81,7 +103,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--slack-channel", help="Channel ID for status-only completion notices")
     commands = parser.add_subparsers(dest="operation", required=True)
     custom = commands.add_parser("tool", help="Handle one native command tool request from stdin")
-    custom.add_argument("tool", choices=("health", "send", "result", "wait"))
+    custom.add_argument("tool", choices=("health", "send", "result", "wait", "ack"))
+    commands.add_parser("events", help=argparse.SUPPRESS)
+    stats = commands.add_parser("events-stats", help="Count webhook responses and explicit completion ACKs")
+    stats.add_argument("workspace", nargs="?", help="Filter to one known workspace (default: all workspaces)")
+    deliver = commands.add_parser("deliver", help=argparse.SUPPRESS)
+    deliver.add_argument("workspace")
+    deliver.add_argument("request_id")
     login = commands.add_parser("login", help="Open a private profile for OmO OAuth sign-in")
     login.add_argument("workspace")
     for name, help_text in {
@@ -102,9 +130,24 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    _job_home()
     try:
         if args.operation == "tool":
             response = tool(args.tool)
+        elif args.operation == "events":
+            from stelae_lib.omo_jobs import events
+
+            # JSON-RPC errors are valid IPC replies. The proxy discards stdout on process failure.
+            print(json.dumps(events.rpc_input(sys.stdin.buffer.read(12_289)), ensure_ascii=True))
+            return 0
+        elif args.operation == "events-stats":
+            from stelae_lib.omo_jobs import events
+
+            response = dict(events.delivery_statistics(args.workspace))
+        elif args.operation == "deliver":
+            from stelae_lib.omo_jobs import notification
+
+            response = notification.deliver(args)
         elif args.operation == "clear-stale":
             from stelae_lib.omo_jobs.herdr import clear_stale
 

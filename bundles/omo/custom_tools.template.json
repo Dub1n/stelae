@@ -60,6 +60,23 @@
         "required": ["workspace", "request_id"],
         "additionalProperties": false
       }
+    },
+    {
+      "name": "omo_ack_completion",
+      "description": "Acknowledge that you received an OmO completion event. Call this using the event envelope's ID, the subscribed workspace, and the event's request ID. A timely acknowledgment suppresses the Slack fallback.",
+      "command": "{{PYTHON}}",
+      "args": ["-E", "{{STELAE_DIR}}/scripts/omo_jobs.py", "tool", "ack"],
+      "timeout": 8,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "workspace": {"type": "string", "minLength": 1, "maxLength": 4096},
+          "request_id": {"type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{7,63}$"},
+          "event_id": {"type": "string", "pattern": "^evt_[A-Za-z0-9_-]{32}$"}
+        },
+        "required": ["workspace", "request_id", "event_id"],
+        "additionalProperties": false
+      }
     }
   ]
 }

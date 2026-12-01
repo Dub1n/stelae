@@ -209,9 +209,9 @@ def test_claim_requires_current_fingerprint_and_serializes_workspace(root: Path)
     jobs.claim(first, fingerprint)
     with pytest.raises(jobs.Refusal, match="workspace_busy"):
         jobs.claim(second, jobs.review(second)[1])
-    jobs.settle(first, ("x" + "é" * 3000).encode())
+    jobs.settle(first, ("x" + "é" * 5000).encode())
     assert jobs.result(first) == {
-        "status": "complete", "request_id": REQUEST, "output": "x" + "é" * 2047, "truncated": True,
+        "status": "complete", "request_id": REQUEST, "output": "x" + "é" * 4095, "truncated": True,
     }
     assert jobs.submit(first) == {"status": "complete", "request_id": REQUEST, "duplicate": True}
     jobs.claim(second)
@@ -266,7 +266,7 @@ def test_collect_projects_safe_text_with_utf8_truncation(ticket: jobs.Brief, mon
          "assistantMessageEvent": {"type": "text_end", "content": "private tool content"}},
         {"type": "message_update", "assistantMessageEvent": {"type": "text_end", "content": "Progress token=sample"}},
         {"type": "message_end", "message": {"role": "assistant", "stopReason": "stop",
-         "content": [{"type": "thinking", "thinking": "private"}, {"type": "text", "text": "€" * 2000}]}},
+         "content": [{"type": "thinking", "thinking": "private"}, {"type": "text", "text": "€" * 3000}]}},
     ]
     stream = b"bad\n" + b"x" * (LINE_BYTES + 1) + b"\n" + b"".join(json.dumps(x).encode() + b"\n" for x in payload)
     command = ("import os, sys; assert 'FIXTURE_ENV_SECRET' not in os.environ; "
@@ -281,7 +281,7 @@ def test_collect_projects_safe_text_with_utf8_truncation(ticket: jobs.Brief, mon
         output = runtime.collect(proc, proc.stdout.fileno(), parser)
     jobs.settle(ticket, output)
     assert progress == ["Progress [redacted]"]
-    assert jobs.result(ticket)["output"] == "€" * 1365
+    assert jobs.result(ticket)["output"] == "€" * 2730
     assert jobs.result(ticket)["truncated"] is True
 
 

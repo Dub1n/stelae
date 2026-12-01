@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import os
 import shutil
@@ -16,7 +17,7 @@ from mcp.client.stdio import stdio_client
 from stelae_lib.catalog.store import load_catalog_store
 
 ROOT = Path(__file__).resolve().parents[1]
-OMO_TOOLS = {"omo_health", "omo_send_brief", "omo_get_result", "omo_wait"}
+OMO_TOOLS = {"omo_health", "omo_send_brief", "omo_get_result", "omo_wait", "omo_ack_completion"}
 
 
 @asynccontextmanager
@@ -44,6 +45,37 @@ def install_omo(config: Path) -> None:
         cwd=config, env=env, check=False, timeout=30, capture_output=True, text=True,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_events_command_returns_callback_refusal_as_json_rpc_not_process_failure(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    project = tmp_path / "project"
+    project.mkdir()
+    allowlist = tmp_path / "omo-events-callback-host"
+    allowlist.write_text("allowed.invalid\n", encoding="ascii")
+    allowlist.chmod(0o600)
+    env = {key: value for key, value in os.environ.items() if not key.startswith("STELAE_")}
+    env.update(STELAE_CONFIG_HOME=str(tmp_path), STELAE_STATE_HOME=str(state))
+    subprocess.run(
+        [sys.executable, "-c",
+         "import sys; from pathlib import Path; from stelae_lib.omo_jobs.directories import profile; "
+         "profile(Path(sys.argv[1]), create=True)", str(project)],
+        cwd=ROOT, env=env, check=True, timeout=5,
+    )
+    request = {"jsonrpc": "2.0", "id": 1, "method": "events/subscribe", "params": {
+        "name": "omo.job_finished", "arguments": {"workspace": str(project)},
+        "delivery": {"mode": "webhook", "url": "https://denied.invalid/callback",
+                     "secret": "whsec_" + base64.b64encode(b"x" * 32).decode("ascii")},
+    }}
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/omo_jobs.py"), "events"], env=env,
+        input=json.dumps(request), check=False, timeout=5, capture_output=True, text=True,
+    )
+    assert json.loads(result.stdout)["error"] == {
+        "code": -32015, "message": "CallbackEndpointError", "data": {"reason": "host_denied"},
+    }
+    assert result.returncode == 0, "the proxy discards stdout when the command exits nonzero"
 
 
 @pytest.mark.anyio

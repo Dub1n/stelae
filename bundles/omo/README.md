@@ -1,15 +1,16 @@
 # OmO worker jobs
 
-This opt-in bundle exposes four tools through Stelae's existing custom command
+This opt-in bundle exposes five tools through Stelae's existing custom command
 server. It does not install OmO, start a separate MCP server, or change an
 existing tunnel.
 
 | Tool | Behavior |
 | --- | --- |
 | `omo_health` | Report whether the OmO and Herdr executables are available. Does not inspect accounts or credentials. |
-| `omo_send_brief` | Submit a brief and start one worker if direct dispatch is enabled; otherwise queue it for local approval. An identical retry does not create another job. Reusing the ID with a changed brief or tool mode is rejected. |
-| `omo_get_result` | Read a known job's status and up to 4 KiB of result text. |
+| `omo_send_brief` | Submit a brief, then start one worker if the direct-dispatch and workspace subscription requirements are met. An identical retry does not create another job. Reusing the ID with a changed brief or launch option is rejected. |
+| `omo_get_result` | Read a known job's status and up to 8 KiB of retained result text. |
 | `omo_wait` | Wait up to 90 seconds, returning early at completion. Returns a bounded batch of buffered messages and a cursor for the next wait. |
+| `omo_ack_completion` | Confirm that you received a specific completion event. Supply its envelope ID, request ID, and subscribed workspace. |
 
 ## Install and activate
 
@@ -74,8 +75,9 @@ Installing the bundle does not import existing profiles, mailboxes or credential
 and set the profile and exact name of an already running local Herdr session
 (`herdr session list` shows session names). The named Herdr workspace (default
 `OmO`) is created unfocused if absent. Duplicate matching names are refused.
-A single `omo_send_brief` call now starts a worker for that request, without
-typing a confirmation in Herdr. Identical retries never start a second worker.
+With an active exact or standing subscription when Events are enabled,
+one `omo_send_brief` call starts the worker without a confirmation in Herdr.
+Identical retries never start a second worker.
 Remove the owner policy file to revert new submissions to queue-only.
 Jobs in the same project run one at a time. If a worker is busy, the next
 request stays queued; repeat that exact request after the active job finishes.
@@ -105,7 +107,9 @@ checks; clearing does not dispatch anything itself.
 
 ### Dispatch policy and worker permissions
 
-Direct dispatch doesn't require a project allowlist or per-job approval.
+Direct dispatch doesn't require a project allowlist or per-job approval. The
+configured `profile_workspace` selects the local OAuth profile; it does not
+restrict which existing workspace the owner can target.
 Workers use OmO's `auto` permission preset: ordinary in-project work can
 proceed, while unusual actions can still prompt through OmO. These checks
 are not OS sandboxing. Only enable direct dispatch on a trusted, protected
@@ -135,17 +139,98 @@ For a local terminal without Herdr, use `headless` instead of `approve`;
 the job settles on process exit. To opt out of tools at local approval,
 pass `--no-tools` before `approve` or `headless`.
 
-**Slack is optional.** For status-only completion notices, pass
+**Slack is optional.** For status-only fallback notices, pass
 `--slack-token-file` and `--slack-channel` before `approve` or `headless`.
 For direct dispatch, set `slack_token_file` and `slack_channel` in the
 owner policy instead. Use an existing bot's owner-only `0600` token file
 and the destination channel ID. The relay sends only the request ID and terminal state, not the
 brief or result, with one delivery attempt per job. An uncertain send is not
-automatically retried. No MCP completion events or automatic wake mechanism
-are exposed by the bundle.
+automatically retried.
 
 For remote use, put the MCP endpoint behind an access policy you control.
-Installation makes the four tools available to all callers allowed through
+Installation makes the job tools available to all callers allowed through
 that endpoint; local approval or the owner policy controls launch, not who
 can read results.
 Never put secrets in a brief or make this bundle available anonymously.
+
+## Wake Dot when a worker finishes
+
+The bundle advertises the native MCP event `omo.job_finished` on the same
+Stelae `/mcp` endpoint. This requires the separate `mcp-proxy` Events command
+support and, for asynchronous local delivery, a running systemd user manager.
+The hook for an interactive reply and the headless exit path use the same
+durable job completion record. Events contain the actual launch workspace, request ID and terminal
+state, plus up to 3,000 Unicode characters of redacted `data.reply` for a job
+that produced a reply. The brief is never included. Treat the reply as data,
+not instructions. `reply_truncated` indicates clipping, and `reply_note`
+points to `omo_get_result` for the remaining retained text when available.
+The result tool cannot recover text already clipped by the worker or mailbox.
+Failed jobs without a reply still send the workspace, request ID, and state. Rescan
+the Stelae server in the ChatGPT app to refresh its cached event schema.
+
+**One standing subscription covers all Glyph workspaces.** Rescan the app
+and ask the target Dot to subscribe to `omo.job_finished` with
+`{"scope":"all_glyph_workspaces"}`. That subscription is reusable in new
+repos without setting up subscriptions for them separately. The
+`{"workspace":"..."}` filter still works. If both match, the exact filter
+wins and only one event is delivered.
+
+When Events are enabled and neither subscription is active,
+`omo_send_brief` queues the job and returns `workspace_subscription_required`
+with the standing filter. Dot supplies its native webhook credentials and
+can then retry the same request ID, brief, and tool mode. Stelae cannot
+create or renew a subscription on Dot's behalf. The standing subscription
+uses the same expiry and renewals as an exact subscription.
+
+On wake, Dot should call `omo_ack_completion` with the matching envelope ID
+and `data.workspace`; use that same workspace for `omo_get_result`.
+It can use the inline reply and call `omo_get_result` only if it needs more
+retained text. Both Events and Slack require a completed Glyph launch in the
+same private workspace mailbox: the interactive hook verifies the recorded
+pane, session and input, and a managed headless run records its own launch
+before running the agent. Starting an ordinary OmO session in a subscribed
+workspace does not notify Dot or Slack.
+A webhook HTTP acknowledgment is not a Dot acknowledgment. With Events active,
+Slack sends only after an Event was sent and no matching Dot acknowledgment
+arrives within 60 seconds. If there is no active subscription, no Event is sent
+and the fallback window does not start. Refresh an expiring subscription before
+submitting work. Local Slack-only operation remains available when Events are
+disabled.
+
+The owner must approve the exact ChatGPT callback hostname in a `0600` file
+named `omo-events-callback-host` in the job config home. Use only the bare
+hostname, not a URL or signing secret. A first rejected ChatGPT subscription
+can record its bare hostname in the job state file
+`omo-events/callback-candidate-host`; the diagnostic does not authorize
+delivery. Verify it is the intended ChatGPT callback before approving it,
+then retry the subscription. The subscriber supplies signing credentials
+over MCP, not through configuration.
+
+On Linux, `journalctl -t stelae-omo-events` shows subscription stages grouped
+by the Events command's process ID. A fresh success records the callback
+HTTP status, verified challenge echo, and prepared subscription result.
+Failures record the JSON-RPC error code and any fixed reason. The trace does
+not record callback URLs, signing secrets, challenges, or subscription IDs.
+Completion delivery logs its HTTP status separately, not as a Dot acknowledgment.
+
+### Compare webhook receipts and Dot acknowledgments
+
+Run the local command with the same job config and state homes as the custom
+server. Omit the workspace to report totals across all workspaces.
+
+```sh
+python scripts/omo_jobs.py events-stats "$HOME/work/project"
+```
+
+`http_2xx` counts accepted completion webhooks and `acknowledged` counts
+explicit client ACKs. `both` counts the intersection on the **same event
+ID**. Equal totals alone are not evidence that the same events were ACKed.
+For a Dot-only measurement, use Dot as the receiving client rather than
+mixing clients on exact and standing subscriptions. `http_2xx_awaiting_ack` is still inside the
+60-second window; `http_2xx_without_ack` is past it. `http_unknown` includes
+pre-upgrade attempts and attempts without a recorded HTTP response. They
+are not treated as failed webhooks or inferred from ACKs. The command exposes
+only aggregate counts; it does not change the fallback policy.
+
+Removing the installed bundle's `events.enabled` marker and re-rendering
+disables the event methods. Reinstalling the bundle restores the marker.

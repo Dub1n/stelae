@@ -6,7 +6,7 @@ import json
 from collections.abc import Callable
 from typing import Final
 
-from .mailbox import MAX_BYTES
+from .mailbox import RESULT_BYTES
 from .wait import visible
 
 LINE_BYTES: Final = 65_536
@@ -66,7 +66,7 @@ class RunnerEvents:
             return
         text = "\n".join(block["text"] for block in content if isinstance(block, dict)
                          and block.get("type") == "text" and isinstance(block.get("text"), str))
-        text, clipped = visible(text)
+        text, clipped = visible(text, RESULT_BYTES)
         # Preserve the byte-based settle contract even if clipping split a codepoint.
         encoded = text.encode()
-        self.output = encoded.ljust(MAX_BYTES + 1, b" ") if clipped else encoded
+        self.output = encoded.ljust(RESULT_BYTES + 1, b" ") if clipped else encoded

@@ -24,10 +24,6 @@ class Destination:
     path: Path
     channel: str
 
-    def environment(self) -> dict[str, str]:
-        return {TOKEN_FILE_ENV: str(self.path), CHANNEL_ENV: self.channel}
-
-
 def destination(path: Path | None, channel: str | None) -> Destination | None:
     if path is None and channel is None:
         return None

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import re
 import secrets
 import sqlite3
@@ -14,7 +13,8 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 
 from . import herdr, slack
 from .directories import is_alias, state_root
-from .mailbox import Refusal, Ticket, mailbox, private_dir
+from .launch_proof import record_workspace
+from .mailbox import RESULT_BYTES, Refusal, Ticket, mailbox, private_dir
 from .wait import publish, visible
 
 _EVENT_BYTES: Final = 65_536
@@ -43,8 +43,6 @@ class EventResult(TypedDict):
 class Transition:
     emitted: bool
     terminal: slack.Terminal | None = None
-    slack_file: str | None = None
-    slack_channel: str | None = None
 
 
 def _target(raw: str) -> Path:
@@ -70,20 +68,17 @@ def commit_event(ticket: Ticket, stdin: BinaryIO) -> EventResult:
     target = _target(ticket.workspace)
     with herdr.locked(target):
         with mailbox(target) as conn:
-            outcome = _transition(conn, ticket, event)
+            outcome = _transition(conn, ticket, target, event)
         if event.phase == "progress" and outcome.emitted:
             publish(ticket, "message", event.text, target=target)
     if outcome.terminal is None:
         return {"emitted": outcome.emitted}
-    delivery = slack.Delivery(ticket, target, outcome.terminal)
-    if (os.environ.get(slack.TOKEN_FILE_ENV), os.environ.get(slack.CHANNEL_ENV)) != (
-            outcome.slack_file, outcome.slack_channel):
-        return {"emitted": True, "relay": "slack_destination_mismatch"}
-    recipient = slack.destination(Path(outcome.slack_file) if outcome.slack_file else None, outcome.slack_channel)
-    return {"emitted": True, "relay": slack.notify(delivery, recipient)}
+    from .notification import notify
+
+    return {"emitted": True, "relay": notify(ticket, target)}
 
 
-def _transition(conn: sqlite3.Connection, ticket: Ticket, event: NativeEvent) -> Transition:
+def _transition(conn: sqlite3.Connection, ticket: Ticket, target: Path, event: NativeEvent) -> Transition:
     row = herdr.read_launch(conn, ticket)
     if not (secrets.compare_digest(row.token, event.token) and event.pane_id == row.pane_id):
         raise Refusal("native_identity_mismatch")
@@ -93,7 +88,7 @@ def _transition(conn: sqlite3.Connection, ticket: Ticket, event: NativeEvent) ->
             and (event.initial_turn is None) == (event.phase == "rejected")
             and event.phase in {"settled", "rejected"}):
         return Transition(False)
-    if row.state != "started":
+    if row.state != "started" or row.payload is None:
         raise Refusal("native_identity_mismatch")
     match event.phase:
         case "bind":
@@ -115,22 +110,23 @@ def _transition(conn: sqlite3.Connection, ticket: Ticket, event: NativeEvent) ->
         case unreachable:
             assert_never(unreachable)
     status = _settle(conn, ticket, event)
-    return Transition(True, status, row.slack_file, row.slack_channel)
+    record_workspace(conn, ticket, target, row.payload["cwd"])
+    return Transition(True, status)
 
 
 def _settle(conn: sqlite3.Connection, ticket: Ticket, event: NativeEvent) -> slack.Terminal:
-    text, clipped = visible(event.text)
+    text, clipped = visible(event.text, RESULT_BYTES)
     state: slack.Terminal = "failed" if event.failed or not text.strip() else "complete"
     changed = conn.execute(
-        """UPDATE jobs SET state=?,output=?,truncated=?,finished_at=CURRENT_TIMESTAMP
+        """UPDATE jobs SET state=?,output=?,truncated=?,finished_at=STRFTIME('%Y-%m-%d %H:%M:%f','now')
         WHERE request_id=? AND state='running'""",
         (state, text.strip() if state == "complete" else None, clipped or event.clipped, ticket.request_id),
     ).rowcount
     if changed != 1:
         raise Refusal("not_running")
     conn.execute(
-        """UPDATE omo_launches SET state=?,session_id=?,input_id=?,initial_turn=?,payload=NULL,
-        slack_file=NULL,slack_channel=NULL WHERE request_id=?""",
+        """UPDATE omo_launches SET state=?,session_id=?,input_id=?,initial_turn=?,payload=NULL
+        WHERE request_id=?""",
         (state, event.session_id, event.input_id, event.initial_turn, ticket.request_id),
     )
     return state

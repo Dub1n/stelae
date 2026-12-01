@@ -20,7 +20,8 @@ from stelae_lib.config_overlays import config_home, state_home
 
 from . import completion, herdr, slack
 from .directories import directory, profile
-from .mailbox import Approval, Refusal, Ticket, claim_in, mailbox, review, settle, workspace
+from .launch_proof import HeadlessApproval, HeadlessLaunch
+from .mailbox import Approval, Refusal, Ticket, review, workspace
 from .runner_events import RunnerEvents
 from .runtime import collect, profile_env, review_for_approval
 from .wait import publish
@@ -65,8 +66,11 @@ def _terminal() -> None:
 
 
 def _stelae_env() -> dict[str, str]:
-    return {"STELAE_CONFIG_HOME": str(config_home().resolve(strict=True)),
-            "STELAE_STATE_HOME": str(state_home().resolve(strict=True))}
+    env = {"STELAE_CONFIG_HOME": str(config_home().resolve(strict=True)),
+           "STELAE_STATE_HOME": str(state_home().resolve(strict=True))}
+    if os.environ.get("STELAE_OMO_EVENTS_ENABLED") == "1":
+        env["STELAE_OMO_EVENTS_ENABLED"] = "1"
+    return env
 
 
 def _agent_env(target: Path) -> dict[str, str]:
@@ -120,10 +124,15 @@ def launch_approved(args: argparse.Namespace, ticket: Ticket, payload: Approval,
     target = workspace(ticket.workspace).resolve(strict=True)
     if review(ticket) != (payload, fingerprint) or workspace(ticket.workspace).resolve(strict=True) != target:
         raise Refusal("approval_mismatch")
+    route = herdr.Route(args.herdr_workspace, getattr(args, "herdr_session", None))
+    if route.session_name is not None:
+        from . import events, notification
+
+        if notification.enabled() and not events.subscription_ready(target):
+            raise Refusal("workspace_subscription_required")
     selection = args.profile_workspace
     subscription = _profile(selection)
     recipient = slack.destination(args.slack_token_file, getattr(args, "slack_channel", None))
-    route = herdr.Route(args.herdr_workspace, getattr(args, "herdr_session", None))
     binary = os.path.abspath(sys.executable)  # Keep the venv interpreter path, not its symlink target.
     env = {"PATH": herdr.LINUX_PATH, **_stelae_env()}
     assignments = [f"{key}={value}" for key, value in env.items()]
@@ -152,8 +161,6 @@ def _run_tui(args: argparse.Namespace, ticket: Ticket) -> NoReturn:
                STELAE_OMO_PYTHON=os.path.abspath(sys.executable), STELAE_OMO_SCRIPT=str(herdr.SCRIPT),
                STELAE_OMO_TARGET=str(target), STELAE_OMO_REQUEST=ticket.request_id, STELAE_OMO_TOKEN=launch.token,
                STELAE_OMO_PROMPT_HASH=hashlib.sha256(prompt.encode()).hexdigest())
-    if launch.slack_file is not None and launch.slack_channel is not None:
-        env.update({slack.TOKEN_FILE_ENV: launch.slack_file, slack.CHANNEL_ENV: launch.slack_channel})
     flags = _agent_flags(no_tools=launch.no_tools, no_approve=bool(launch.payload.get("no_approve")))
     os.execve(binary, [binary, *flags, "-e", str(HOOK), "--", prompt], env)
 
@@ -192,8 +199,7 @@ def _headless(args: argparse.Namespace, ticket: Ticket) -> HeadlessResult:
     recipient = slack.destination(args.slack_token_file, getattr(args, "slack_channel", None))
     binary = herdr.linux_binary("omo")
     no_tools = bool(payload.get("no_tools") or getattr(args, "no_tools", False))
-    with mailbox(target) as conn:
-        claim_in(conn, ticket, fingerprint)
+    launch = HeadlessLaunch.claim(HeadlessApproval(target, ticket, fingerprint, payload["cwd"], recipient))
     output = None
     error = "omo_empty_result"
     try:
@@ -204,10 +210,12 @@ def _headless(args: argparse.Namespace, ticket: Ticket) -> HeadlessResult:
         error = refusal.code
     except (OSError, sqlite3.Error, subprocess.TimeoutExpired):
         error = "local_operation_failed"
-    settle(ticket, output, target=target)
+    launch.finish(output)
     status: slack.Terminal = "complete" if output is not None else "failed"
+    from .notification import notify
+
     response = HeadlessResult(status=status, request_id=ticket.request_id,
-                              relay=slack.notify(slack.Delivery(ticket, target, status), recipient))
+                              relay=notify(ticket, target))
     if output is None:
         response["error"] = error
     return response

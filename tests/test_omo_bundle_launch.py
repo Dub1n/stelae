@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
@@ -10,16 +11,17 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from argparse import Namespace
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from stelae_lib.config_overlays import config_home, state_home
 from scripts import omo_jobs
 from scripts.omo_jobs import submit as dispatch_submit
-from stelae_lib.config_overlays import config_home, state_home
-from stelae_lib.omo_jobs import herdr, mailbox, operator, slack
+from stelae_lib.omo_jobs import events, herdr, launch_proof, mailbox, notification, operator, slack, webhook
 from stelae_lib.omo_jobs.wait import wait
 
 
@@ -30,6 +32,7 @@ def job(tmp_path, monkeypatch):
     monkeypatch.setenv("STELAE_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("STELAE_STATE_HOME", str(tmp_path / "config" / "state"))
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("STELAE_OMO_EVENTS_ENABLED", raising=False)
     for key in (*herdr.herdr_env(), slack.TOKEN_FILE_ENV, slack.CHANNEL_ENV):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(slack.http.client, "HTTPSConnection", lambda *a, **k: pytest.fail("network forbidden"))
@@ -180,6 +183,51 @@ def test_launch_does_not_dispatch_again_after_refusal(job, monkeypatch, count, e
     assert mailbox.result(job)["status"] == status
 
 
+def test_dispatch_reuses_standing_subscription_and_preserves_existing_exact_scope(job, tmp_path, monkeypatch):
+    other = tmp_path / "second repo"
+    other.mkdir()
+    mailbox.profile(other, create=True)
+    allowlist = config_home() / events.CALLBACK_HOST_FILE
+    allowlist.write_text("dot.invalid\n")
+    allowlist.chmod(0o600)
+    policy = config_home() / "omo-dispatch.json"
+    policy.write_text(json.dumps({"profile_workspace": "oauth", "herdr_session": "route-1"}))
+    policy.chmod(0o600)
+    monkeypatch.setenv("STELAE_OMO_EVENTS_ENABLED", "1")
+    verified = []
+    monkeypatch.setattr(webhook, "verify", lambda callback, *_: verified.append(callback.target))
+
+    def subscribe(selection, callback_path):
+        params = {"name": "omo.job_finished", "arguments": selection,
+                  "delivery": {"mode": "webhook", "url": "https://dot.invalid/" + callback_path,
+                               "secret": "whsec_" + base64.b64encode(b"x" * 32).decode()}}
+        return events.rpc("events/subscribe", params)["id"]
+
+    exact = {"workspace": str(other)}
+    standing = {"scope": "all_glyph_workspaces"}
+    original = subscribe(exact, "original")
+    fixture = HerdrFixture(count=1)
+    monkeypatch.setattr(herdr, "linux_binary", lambda name: f"/fixture/{name}")
+    monkeypatch.setattr(herdr.subprocess, "run", fixture.run)
+    brief = mailbox.Brief(**job.model_dump(), brief="Discuss the fixture result")
+    first = dispatch_submit(brief)
+    assert first["status"] == "queued" and first["error"] == "workspace_subscription_required"
+    assert first["subscription"] == {"name": "omo.job_finished", "arguments": standing}
+    assert not fixture.tabs
+    assert dispatch_submit(brief) == first | {"duplicate": True}
+    assert subscribe(standing, "second") != original
+    assert dispatch_submit(brief)["status"] == "approved"
+    assert dispatch_submit(brief)["duplicate"] is True
+    assert len(fixture.commands) == 1
+    assert subscribe(exact, "original") == original
+    next_repo = tmp_path / "third repo"
+    next_repo.mkdir()
+    next_brief = mailbox.Brief(workspace=str(next_repo), request_id="next-glyph-job-1", brief="Read files.")
+    assert dispatch_submit(next_brief)["status"] == "approved"
+    assert len(fixture.commands) == 2
+    assert verified == ["/original", "/second"]
+
+
 def test_clear_stale_releases_same_queued_policy_retry(job, tmp_path, monkeypatch, capsys):
     for key in ("STELAE_OMO_JOB_HOME", "STELAE_OMO_JOB_STATE_HOME"):
         monkeypatch.delenv(key, raising=False)
@@ -266,6 +314,101 @@ def test_clear_stale_refuses_running_job_without_herdr_launch(job):
     assert mailbox.result(job)["status"] == "running"
 
 
+def test_terminal_mailbox_without_glyph_launch_cannot_notify(job, monkeypatch):
+    submit(job)
+    allowlist = config_home() / events.CALLBACK_HOST_FILE
+    allowlist.write_text("dot.invalid\n")
+    allowlist.chmod(0o600)
+    now = time.time() - 10
+    monkeypatch.setattr(events, "time", SimpleNamespace(time=lambda: now))
+    monkeypatch.setattr(webhook, "verify", lambda *_: None)
+    events.rpc("events/subscribe", {
+        "name": "omo.job_finished", "arguments": {"scope": "all_glyph_workspaces"},
+        "delivery": {"mode": "webhook", "url": "https://dot.invalid/standing",
+                     "secret": "whsec_" + base64.b64encode(b"x" * 32).decode()},
+    })
+    now = time.time() + 10
+    mailbox.claim(job)
+    mailbox.settle(job, b"unmanaged completion")
+    target = mailbox.workspace(job.workspace)
+    assert events.subscription_ready(target)
+    monkeypatch.setattr(webhook, "deliver", lambda *_, **__: pytest.fail("unmanaged webhook"))
+    assert not events.publish(job, "complete", target=target)
+    monkeypatch.setattr(slack, "notify", lambda *_: pytest.fail("unmanaged Slack notification"))
+    monkeypatch.setattr(events, "publish", lambda *_, **__: pytest.fail("unmanaged event publication"))
+    with pytest.raises(mailbox.Refusal, match="glyph_launch_mismatch"):
+        notification.notify(job, target)
+    with pytest.raises(mailbox.Refusal, match="glyph_launch_mismatch"):
+        notification.deliver(args(job, "deliver", workspace=str(target)))
+
+
+@pytest.mark.parametrize("acknowledged", [False, True])
+@pytest.mark.parametrize("exact", [False, True])
+def test_managed_completion_delivers_once_and_only_unacked_jobs_use_slack(job, tmp_path, monkeypatch, acknowledged, exact):
+    approval, fingerprint = submit(job)
+    target = mailbox.workspace(job.workspace)
+    allowlist = config_home() / events.CALLBACK_HOST_FILE
+    allowlist.write_text("dot.invalid\n")
+    allowlist.chmod(0o600)
+    now = time.time() - 10
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    clock = SimpleNamespace(time=lambda: now, sleep=advance)
+    monkeypatch.setattr(events, "time", clock)
+    monkeypatch.setattr(notification, "time", clock)
+    monkeypatch.setattr(webhook, "verify", lambda *_: None)
+    def subscribe(arguments, path):
+        events.rpc("events/subscribe", {
+            "name": "omo.job_finished", "arguments": arguments,
+            "delivery": {"mode": "webhook", "url": f"https://dot.invalid/{path}",
+                         "secret": "whsec_" + base64.b64encode(b"x" * 32).decode()},
+        })
+
+    subscribe({"scope": "all_glyph_workspaces"}, "standing")
+    if exact:
+        subscribe({"workspace": job.workspace}, "exact")
+    token_file = tmp_path / "token"
+    token_file.write_text("xoxb-fixture-test-token\n")
+    token_file.chmod(0o600)
+    channel = "C0123456789"
+    recipient = slack.Destination(token_file, channel)
+    launch = launch_proof.HeadlessLaunch.claim(
+        launch_proof.HeadlessApproval(target, job, fingerprint, approval["cwd"], recipient),
+    )
+    launch.finish(b"verified worker output")
+    now = time.time() + 10
+    posted, relayed = [], []
+
+    def post(callback, message, _keys, *, before_send):
+        assert before_send()
+        posted.append(message.event_id)
+        assert callback.target == ("/exact" if exact else "/standing")
+        assert json.loads(message.body)["data"]["workspace"] == job.workspace
+        if acknowledged:
+            assert events.acknowledge(job, message.event_id) == {"acknowledged": True}
+        return 204
+
+    def relay(_token, body):
+        relayed.append(json.loads(body)["channel"])
+        return 200, json.dumps({"ok": True, "channel": channel}).encode()
+
+    monkeypatch.setattr(webhook, "deliver", post)
+    monkeypatch.setattr(slack, "_transport", relay)
+    command = args(job, "deliver", workspace=str(target))
+    first, second = notification.deliver(command), notification.deliver(command)
+    assert len(posted) == 1
+    if acknowledged:
+        assert first == second == {"event_attempts": 1, "relay": "event_acknowledged"}
+        assert not relayed
+    else:
+        assert first == {"event_attempts": 1, "relay": "sent"}
+        assert second == {"event_attempts": 1, "relay": "already_attempted_no_retry"}
+        assert relayed == [channel]
+
+
 def test_event_rejects_unbound_turn_and_settles_without_a_second_notification(job, tmp_path, monkeypatch):
     fake = HerdrFixture(count=1)
     payload, fingerprint = submit(job)
@@ -289,8 +432,8 @@ def test_event_rejects_unbound_turn_and_settles_without_a_second_notification(jo
     in_pane(monkeypatch)
     with pytest.raises(ExecCalled):
         operator.run(args(job, "run"))
-    for key in (slack.CHANNEL_ENV, slack.TOKEN_FILE_ENV):
-        monkeypatch.setenv(key, output.env[key])
+    monkeypatch.setenv(slack.CHANNEL_ENV, "C9999999999")
+    monkeypatch.setenv(slack.TOKEN_FILE_ENV, str(tmp_path / "unapproved-token"))
 
     def emit(phase, **changes):
         event = dict(phase=phase, pane_id="pane-0", session_id="agent-session", input_id="original",

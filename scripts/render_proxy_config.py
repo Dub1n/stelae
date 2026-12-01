@@ -130,6 +130,7 @@ def main() -> None:
     except Exception as exc:
         raise SystemExit(f"Rendered JSON invalid: {exc}") from exc
 
+    _configure_omo_events(rendered_data, env_values)
     rendered = json.dumps(rendered_data, indent=2, ensure_ascii=False)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -142,6 +143,25 @@ def main() -> None:
         f" overlay={overlay_template or 'none'}"
         f" output={output_path}"
     )
+
+
+def _configure_omo_events(data: dict, values: dict[str, str]) -> None:
+    home = Path(values["STELAE_CONFIG_HOME"])
+    marker = home / "bundles" / "omo" / "events.enabled"
+    if not marker.is_file() or not marker.resolve().is_relative_to(home.resolve()):
+        return
+    custom_env = data["mcpServers"]["custom"].setdefault("env", {})
+    context = {
+        "STELAE_CONFIG_HOME": custom_env.get("STELAE_OMO_JOB_HOME") or str(home),
+        "STELAE_STATE_HOME": custom_env.get("STELAE_OMO_JOB_STATE_HOME") or values["STELAE_STATE_HOME"],
+    }
+    # Both the event methods and custom jobs must use the same private state.
+    custom_env["STELAE_OMO_EVENTS_ENABLED"] = "1"
+    data["mcpProxy"]["eventsCommand"] = {
+        "command": values["PYTHON"],
+        "args": ["-E", str(Path(values["STELAE_DIR"]) / "scripts" / "omo_jobs.py"), "events"],
+        "env": context | {"STELAE_OMO_EVENTS_ENABLED": "1"},
+    }
 
 
 if __name__ == "__main__":

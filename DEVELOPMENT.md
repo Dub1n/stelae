@@ -183,8 +183,21 @@ its absence leaves submit queue-only. No tool request can supply its own
 Herdr session, profile, permission rules, or Slack credential. The explicit
 OmO hook is only used in the interactive path. Headless jobs use OmO's
 bounded JSON output and exit status, without Herdr.
-Slack completion is optional in both modes. See the bundle README for
-installation and the separate proxy timeout requirement.
+Slack completion is optional in both modes. With native MCP Events enabled,
+the proxy forwards the three Events methods to the bundle's fixed command.
+The terminal hook and headless exit schedule the signed completion from the
+same durable mailbox. A transient user systemd service owns the outbound
+delivery and ACK window, so neither the MCP call nor the Herdr pane waits a
+minute. Only an in-window `omo_ack_completion` suppresses the Slack fallback;
+HTTP acceptance alone does not. The local `events-stats` command compares
+transport receipts and ACKs for the same event, independently of this policy.
+Completion Events include up to 3,000 characters of a successful reply.
+Delivery requires the matching terminal Glyph launch, not just a completed
+mailbox row. Named direct dispatch with Events enabled needs an active exact
+or standing all-Glyph-workspaces subscription. Exact routing takes
+precedence when both match; both paths share the same request dedupe.
+See the bundle README for install, callback trust, and the separate proxy
+requirements.
 
 ## Discovery and Server Management
 

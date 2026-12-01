@@ -10,7 +10,8 @@
           "omo_health": {"annotations": {"readOnlyHint": true}},
           "omo_send_brief": {"annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true}},
           "omo_get_result": {"annotations": {"readOnlyHint": true}},
-          "omo_wait": {"annotations": {"readOnlyHint": true}}
+          "omo_wait": {"annotations": {"readOnlyHint": true}},
+          "omo_ack_completion": {"annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true}}
         }
       }
     }
