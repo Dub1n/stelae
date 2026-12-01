@@ -51,8 +51,9 @@ def args(ticket, operation, **overrides):
     return Namespace(**(fields | overrides))
 
 
-def submit(ticket, no_tools=False):
-    mailbox.submit(mailbox.Brief(**ticket.model_dump(), brief="Discuss the fixture result", no_tools=no_tools))
+def submit(ticket, no_tools=False, no_approve=False):
+    mailbox.submit(mailbox.Brief(**ticket.model_dump(), brief="Discuss the fixture result",
+                                 no_tools=no_tools, no_approve=no_approve))
     return mailbox.review(ticket)
 
 
@@ -116,9 +117,12 @@ def capture_exec(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("direct,no_tools", [(True, False), (False, True)])
-def test_launch_creates_no_focus_workspace_and_consumes_one_exact_pane(job, tmp_path, monkeypatch, direct, no_tools):
+@pytest.mark.parametrize("no_approve", [False, True])
+def test_launch_creates_no_focus_workspace_and_consumes_one_exact_pane(
+    job, tmp_path, monkeypatch, direct, no_tools, no_approve,
+):
     fake = HerdrFixture()
-    approved, fingerprint = submit(job, no_tools)
+    approved, fingerprint = submit(job, no_tools, no_approve)
     if not direct:
         in_pane(monkeypatch, HERDR_PANE_ID="caller-pane", HERDR_TAB_ID="caller-tab")
         monkeypatch.setattr(operator, "review_for_approval", lambda _: (approved, fingerprint))
@@ -151,6 +155,8 @@ def test_launch_creates_no_focus_workspace_and_consumes_one_exact_pane(job, tmp_
     assert "--no-model-fallback" in output.argv
     assert "--tools" not in output.argv and "--permission" not in output.argv
     assert ("--no-tools" in output.argv) == no_tools
+    assert ("--no-approve" in output.argv) == no_approve
+    assert "--approve" not in output.argv
     assert output.argv[-1] == approved["brief"]
     assert output.env["STELAE_OMO_PROMPT_HASH"] == hashlib.sha256(approved["brief"].encode()).hexdigest()
     assert "OPENAI_API_KEY" not in output.env and "PYTHONPATH" not in output.env
@@ -307,14 +313,16 @@ def test_event_rejects_unbound_turn_and_settles_without_a_second_notification(jo
 
 
 @pytest.mark.parametrize("exit_code,status", [(0, "complete"), (9, "failed")])
-def test_headless_terminal_review_settles_by_exit(job, tmp_path, monkeypatch, exit_code, status):
-    submit(job)
+@pytest.mark.parametrize("no_approve", [False, True])
+def test_headless_terminal_review_settles_by_exit(job, tmp_path, monkeypatch, exit_code, status, no_approve):
+    submit(job, no_approve=no_approve)
     fake = tmp_path / "runner"
     fake.write_text(f"""#!{sys.executable}
 import json, os, sys
 if os.getcwd() != {job.workspace!r} or "OPENAI_API_KEY" in os.environ:
     sys.exit(7)
 assert sys.stdin.read() == "Discuss the fixture result"
+assert ("--no-approve" in sys.argv) == {no_approve!r} and "--approve" not in sys.argv
 print(json.dumps({{"type":"message_end","message":{{"role":"assistant","stopReason":"stop",
       "content":[{{"type":"text","text":"runner fixture"}}]}}}}))
 sys.exit({exit_code})

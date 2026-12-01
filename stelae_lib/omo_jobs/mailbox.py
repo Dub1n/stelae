@@ -42,6 +42,7 @@ class Ticket(Empty):
 class Brief(Ticket):
     brief: BriefText
     no_tools: bool = False
+    no_approve: bool = False
 
 
 class Wait(Ticket):
@@ -64,6 +65,7 @@ class Approval(DirectoryScope):
     kind: Literal["brief"]
     brief: str
     no_tools: NotRequired[Literal[True]]
+    no_approve: NotRequired[Literal[True]]
 
 
 class _StoredApproval(Empty):
@@ -73,11 +75,14 @@ class _StoredApproval(Empty):
     kind: Literal["brief"]
     brief: BriefText
     no_tools: bool = False
+    no_approve: bool = False
 
     def payload(self) -> Approval:
         payload = Approval(kind=self.kind, brief=self.brief, **self.scope())
         if self.no_tools:
             payload["no_tools"] = True
+        if self.no_approve:
+            payload["no_approve"] = True
         return payload
 
     def scope(self) -> DirectoryScope:
@@ -187,13 +192,15 @@ def submit(job: Brief) -> Submission:
     payload = Approval(kind="brief", brief=job.brief, **directory_scope(cwd))
     if job.no_tools:
         payload["no_tools"] = True
+    if job.no_approve:
+        payload["no_approve"] = True
     encoded = json.dumps(payload, sort_keys=True, ensure_ascii=True)
     fingerprint = _digest(encoded)
     with mailbox(target) as conn:
         conn.execute("CREATE TABLE IF NOT EXISTS authorizations (request_id TEXT PRIMARY KEY, payload TEXT NOT NULL)")
         row = conn.execute("SELECT fingerprint, state FROM jobs WHERE request_id=?", (job.request_id,)).fetchone()
         if row:
-            legacy_match = (selected is None and not job.no_tools and row[0] == _digest(job.brief)
+            legacy_match = (selected is None and not job.no_tools and not job.no_approve and row[0] == _digest(job.brief)
                             and not conn.execute("SELECT 1 FROM authorizations WHERE request_id=?",
                                                  (job.request_id,)).fetchone())
             if row[0] != fingerprint and not legacy_match:

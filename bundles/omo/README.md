@@ -113,6 +113,10 @@ Stelae endpoint. It does not change Stelae's other tools or loopback binding.
 
 To disable all tools for one job, pass `"no_tools": true` to
 `omo_send_brief`. Tools are enabled when this option is omitted.
+Pass `"no_approve": true` to ignore project-local configuration for that job.
+Omitting it (or passing `false`) uses OmO's normal project-trust rules; it
+does not approve an untrusted project or change the `auto` permission preset.
+Retry with the same launch options.
 
 ### Keep local approval instead
 

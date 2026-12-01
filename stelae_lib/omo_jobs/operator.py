@@ -30,7 +30,7 @@ MODEL: Final = f"{PROVIDER}/gpt-6.2-sol"
 HOOK: Final = Path(__file__).resolve().with_name("settled.ts")
 AGENT_FLAGS: Final = (
     "--offline", "--no-session", "--no-extensions", "--no-skills",
-    "--no-prompt-templates", "--no-themes", "--no-context-files", "--no-approve",
+    "--no-prompt-templates", "--no-themes", "--no-context-files",
     "--provider", PROVIDER, "--model", MODEL, "--models", MODEL, "--no-model-fallback",
     "--permission-preset", "auto",
 )
@@ -50,8 +50,13 @@ class HeadlessResult(TypedDict):
     error: NotRequired[str]
 
 
-def _agent_flags(*, no_tools: bool) -> list[str]:
-    return [*AGENT_FLAGS, *(("--no-tools",) if no_tools else ())]
+def _agent_flags(*, no_tools: bool, no_approve: bool) -> list[str]:
+    flags = list(AGENT_FLAGS)
+    if no_tools:
+        flags.append("--no-tools")
+    if no_approve:
+        flags.append("--no-approve")
+    return flags
 
 
 def _terminal() -> None:
@@ -103,7 +108,7 @@ def _login(selection: str) -> NoReturn:
     env = _agent_env(target)
     env["TERM"] = os.environ.get("TERM", "xterm-256color")
     os.chdir(target / "workspace")
-    os.execve(binary, [binary, *_agent_flags(no_tools=True)], env)
+    os.execve(binary, [binary, *_agent_flags(no_tools=True, no_approve=True)], env)
 
 
 def launch_approved(args: argparse.Namespace, ticket: Ticket, payload: Approval, fingerprint: str) -> LaunchResult:
@@ -149,7 +154,7 @@ def _run_tui(args: argparse.Namespace, ticket: Ticket) -> NoReturn:
                STELAE_OMO_PROMPT_HASH=hashlib.sha256(prompt.encode()).hexdigest())
     if launch.slack_file is not None and launch.slack_channel is not None:
         env.update({slack.TOKEN_FILE_ENV: launch.slack_file, slack.CHANNEL_ENV: launch.slack_channel})
-    flags = _agent_flags(no_tools=launch.no_tools)
+    flags = _agent_flags(no_tools=launch.no_tools, no_approve=bool(launch.payload.get("no_approve")))
     os.execve(binary, [binary, *flags, "-e", str(HOOK), "--", prompt], env)
 
 
@@ -163,7 +168,7 @@ class HeadlessJob:
 
 
 def _collect_headless(binary: str, job: HeadlessJob) -> bytes:
-    flags = _agent_flags(no_tools=job.no_tools)
+    flags = _agent_flags(no_tools=job.no_tools, no_approve=bool(job.payload.get("no_approve")))
     runner = RunnerEvents(lambda text: publish(job.ticket, "message", text, target=job.target))
     with herdr.approved_directory(job.payload) as cwd, tempfile.TemporaryFile() as stdin:
         stdin.write(job.payload["brief"].encode())

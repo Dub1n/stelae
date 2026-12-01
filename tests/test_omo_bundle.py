@@ -70,6 +70,8 @@ async def test_omo_bundle_install_enables_native_tools_without_editing_user_conf
     async with custom_mcp(config, tmp_path) as session:
         tools = {tool.name: tool for tool in (await session.list_tools()).tools}
         assert set(tools) == before | OMO_TOOLS
+        trust_option = tools["omo_send_brief"].inputSchema["properties"]["no_approve"]
+        assert trust_option["type"] == "boolean" and trust_option["default"] is False
         assert tools["omo_wait"].inputSchema["properties"]["timeout_seconds"]["maximum"] == 90
         health = await session.call_tool("omo_health")
         assert not health.isError and health.structuredContent["approval"] == "coordinator"
@@ -81,6 +83,8 @@ async def test_omo_bundle_install_enables_native_tools_without_editing_user_conf
         retry = await session.call_tool("omo_send_brief", brief)
         assert retry.structuredContent == result.structuredContent | {"duplicate": True}
         conflict = await session.call_tool("omo_send_brief", brief | {"brief": "Changed advisory text."})
+        assert conflict.structuredContent == {"error": "request_conflict"}
+        conflict = await session.call_tool("omo_send_brief", brief | {"no_approve": True})
         assert conflict.structuredContent == {"error": "request_conflict"}
         status = await session.call_tool("omo_wait", ticket | {"timeout_seconds": 0})
         assert status.structuredContent["status"] == "queued"

@@ -63,7 +63,7 @@ def ticket(root: Path) -> jobs.Brief:
 @pytest.mark.parametrize("edits", [
     {"brief": " \n\t "}, {"brief": "x\0y"}, {"brief": "é" * 2049}, {"brief": "\ud800"},
     {"request_id": "bad-id"}, {"brief": 3}, {"argv": ["ignored"]}, {"model": "ignored"},
-    {"no_tools": "true"}, {"no_tools": 1},
+    {"no_tools": "true"}, {"no_tools": 1}, {"no_approve": "true"}, {"no_approve": 1},
 ])
 def test_send_rejects_invalid_or_extra_fields(edits: dict[str, str | int | list[str]]) -> None:
     args = {"workspace": "/disposable", "request_id": REQUEST, "brief": BRIEF}
@@ -77,14 +77,15 @@ def test_wait_rejects_coerced_or_unbounded_timeouts(timeout: int | float | str) 
         jobs.Wait.model_validate({"workspace": "/disposable", "request_id": REQUEST, "timeout_seconds": timeout})
 
 
-def test_no_tools_changes_the_reviewed_fingerprint_only_when_true(root: Path) -> None:
+@pytest.mark.parametrize("option", ["no_tools", "no_approve"])
+def test_launch_option_changes_the_reviewed_fingerprint_only_when_true(root: Path, option: str) -> None:
     default = _brief(root)
     jobs.submit(default)
-    assert jobs.submit(jobs.Brief.model_validate(default.model_dump()))["duplicate"] is True
-    assert "no_tools" not in jobs.review(default)[0]
-    enabled = jobs.Brief(workspace=str(root), request_id="bundle-job-02", brief=BRIEF, no_tools=True)
+    assert jobs.submit(jobs.Brief.model_validate(default.model_dump(exclude_defaults=True) | {option: False}))["duplicate"]
+    assert option not in jobs.review(default)[0]
+    enabled = jobs.Brief.model_validate(default.model_dump() | {"request_id": "bundle-job-02", option: True})
     jobs.submit(enabled)
-    assert jobs.review(enabled)[0]["no_tools"] is True
+    assert jobs.review(enabled)[0].get(option) is True
     with pytest.raises(jobs.Refusal, match="request_conflict"):
         jobs.submit(_brief(root, enabled.request_id))
 
