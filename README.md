@@ -66,6 +66,19 @@ When the manifest lists the expected tools and PM2 shows the proxy, FastMCP brid
 - **Remote access:** Configure `~/.cloudflared/config.yml` with the `stelae` tunnel, run it under PM2 (`pm2 start "cloudflared tunnel run stelae" --name cloudflared`), and verify `https://mcp.infotopology.xyz/.well-known/mcp/manifest.json` mirrors the local catalog.
 - **Discovery-driven installs:** Use the `manage_stelae` MCP tool (available through the bridge) to run `discover_servers`, `install_server`, `remove_server`, or `run_reconciler`. The CLI equivalents live in `scripts/stelae_integrator_server.py --cli ...`.
 
+### Hiding MCP prompts
+
+Stelae hides the shell server's broken `examples` prompt by default, so OmO
+doesn't offer `/mcp:stelae:examples`. The shell tools and other prompts are
+unchanged.
+
+To hide another prompt, edit `~/.config/stelae/tool_overrides.json` (or the file
+under your configured `${STELAE_CONFIG_HOME}`) and set
+`servers.<server>.prompts.<prompt>.enabled` to `false`. Use the exact downstream
+server and prompt names. Then render and restart the updated proxy using the
+workflow above, and reconnect your client to refresh its prompt list. See
+[MCP prompt overrides](DEVELOPMENT.md#mcp-prompt-overrides) for a JSON example.
+
 ## Documentation
 
 - [DEVELOPMENT.md](DEVELOPMENT.md) – Maintainer handbook covering environment layering, restart automation, catalog handling, bundle workflows, discovery installs, and troubleshooting.

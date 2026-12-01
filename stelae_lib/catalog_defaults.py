@@ -6,10 +6,15 @@ DEFAULT_CUSTOM_TOOLS: Dict[str, Any] = {
     "tools": [],
 }
 
+DEFAULT_PROMPT_OVERRIDES = {
+    "sh": {"prompts": {"examples": {"enabled": False}}},
+}
+
 DEFAULT_TOOL_OVERRIDES: Dict[str, Any] = {
     "schemaVersion": 2,
     "master": {"tools": {"*": {"annotations": {}}}},
     "servers": {
+        **DEFAULT_PROMPT_OVERRIDES,
         "integrator": {
             "enabled": True,
             "tools": {

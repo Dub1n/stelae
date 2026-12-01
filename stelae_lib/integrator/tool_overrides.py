@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from typing import Any, Dict, Iterable, Sequence
 
-from stelae_lib.catalog_defaults import DEFAULT_TOOL_OVERRIDES
+from stelae_lib.catalog_defaults import DEFAULT_PROMPT_OVERRIDES, DEFAULT_TOOL_OVERRIDES
 from stelae_lib.config_overlays import deep_merge
 from stelae_lib.fileio import atomic_write
 from .discovery import ToolInfo
@@ -300,6 +300,8 @@ class ToolOverridesStore:
 
     def _merged_payload(self) -> Dict[str, Any]:
         merged = deep_merge(self._base_data, self._overlay_data)
+        # Setup seeds a sparse user overlay, so shipped prompt rules belong below it.
+        merged["servers"] = deep_merge(DEFAULT_PROMPT_OVERRIDES, merged["servers"])
         sanitized = _dedupe_schema_arrays(merged)
         self._prune_empty_servers(sanitized)
         return json.loads(json.dumps(sanitized, ensure_ascii=False))
@@ -314,7 +316,8 @@ class ToolOverridesStore:
                 empty.append(name)
                 continue
             tools = fragment.get("tools")
-            if not isinstance(tools, dict) or not tools:
+            prompts = fragment.get("prompts")
+            if not (isinstance(tools, dict) and tools) and not (isinstance(prompts, dict) and prompts):
                 empty.append(name)
         for name in empty:
             servers.pop(name, None)

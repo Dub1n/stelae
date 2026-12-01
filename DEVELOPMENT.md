@@ -134,6 +134,42 @@ To add an aggregate:
 3. Run `python scripts/process_tool_aggregations.py --check-only` to lint.
 4. Render + restart so `${TOOL_OVERRIDES_PATH}` and `${INTENDED_CATALOG_PATH}` refresh.
 
+### MCP prompt overrides
+
+Merge a `prompts` entry into the matching server in your config-home
+`tool_overrides.json`. This example shows the rule Stelae ships for the
+unimplemented `examples` prompt in the starter shell server:
+
+```json
+{
+  "servers": {
+    "sh": {
+      "prompts": {
+        "examples": { "enabled": false }
+      }
+    }
+  }
+}
+```
+
+You don't need to add this rule yourself. Embedded prompt defaults are merged
+beneath the user overlay when runtime overrides are generated. If the
+downstream server later implements the prompt, an explicit `enabled: true` in
+the user file takes precedence. It does not supply the missing implementation.
+
+The updated `mcp-proxy` loads `${TOOL_OVERRIDES_PATH}` at startup and skips
+registering blocked prompts. The rules match exact names within a downstream
+server: they affect `prompts/list` and `prompts/get` on both the shared
+endpoint and the per-server endpoint, without touching `tools` or resources.
+This works in both intended and legacy catalog modes.
+
+For an existing installation, rebuild the updated proxy fork as described in
+[Initial configuration](#initial-configuration), then regenerate overrides
+and restart the proxy (for example, `make restart-proxy` from Stelae).
+Reconnect OmO to refresh its command list. To verify server-side behavior,
+check that `prompts/list` no longer contains `examples` and that a
+`prompts/get` for it returns an unknown-prompt error.
+
 ### Custom script tools
 
 `scripts/custom_tools_server.py` loads `${STELAE_CONFIG_HOME}/custom_tools.json` (override via `STELAE_CUSTOM_TOOLS_CONFIG`). Each entry may include `name`, `description`, `command`, optional `args`, `cwd`, `env`, `timeout`, and `inputMode` (`json` or `none`). Example:
