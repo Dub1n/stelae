@@ -82,6 +82,29 @@ request stays queued; repeat that exact request after the active job finishes.
 If a launch is uncertain, look up the existing request. A ticket that has
 already been claimed will never launch again on retry.
 
+### Clear a stopped Glyph worker
+
+If you already ended the worker but its job still shows `running`, use the
+local CLI with the same config/state homes and Herdr runtime environment as
+dispatch:
+
+```sh
+python scripts/omo_jobs.py clear-stale "$HOME/work/project" request-0001
+```
+
+Use the **old** worker's workspace and request ID. Herdr must still answer a
+pane listing for the recorded named session and workspace, and the recorded
+pane must be absent. A pane that still exists, an unavailable runtime, or a job
+without a verifiable pane is refused. This command does not close panes,
+interrupt workers, or send a completion notification.
+
+`cleared` is a terminal status; the job remains in history and repeating the
+command is safe. Resend the **queued** request with its original ID, brief,
+and options. It goes through the existing dispatch policy and subscription
+checks; clearing does not dispatch anything itself.
+
+### Dispatch policy and worker permissions
+
 Direct dispatch doesn't require a project allowlist or per-job approval.
 Workers use OmO's `auto` permission preset: ordinary in-project work can
 proceed, while unusual actions can still prompt through OmO. These checks

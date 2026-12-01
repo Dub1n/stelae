@@ -16,6 +16,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from scripts import omo_jobs
+from scripts.omo_jobs import submit as dispatch_submit
 from stelae_lib.config_overlays import config_home, state_home
 from stelae_lib.omo_jobs import herdr, mailbox, operator, slack
 from stelae_lib.omo_jobs.wait import wait
@@ -170,6 +172,92 @@ def test_launch_does_not_dispatch_again_after_refusal(job, monkeypatch, count, e
             operator.launch_approved(args(job, "approve", herdr_session="route-1"), job, approved, fingerprint)
     assert len(fake.commands) == runs
     assert mailbox.result(job)["status"] == status
+
+
+def test_clear_stale_releases_same_queued_policy_retry(job, tmp_path, monkeypatch, capsys):
+    for key in ("STELAE_OMO_JOB_HOME", "STELAE_OMO_JOB_STATE_HOME"):
+        monkeypatch.delenv(key, raising=False)
+    policy = config_home() / "omo-dispatch.json"
+    policy.write_text(json.dumps({"profile_workspace": "oauth", "herdr_session": "route-1"}))
+    policy.chmod(0o600)
+    fake = HerdrFixture(count=1)
+    stopped = False
+
+    def run(argv, **kwargs):
+        if stopped and argv[4] == "list":
+            assert argv[1:] == ["--session", "route-1", "pane", "list", "--workspace", "workspace-0"]
+            return subprocess.CompletedProcess(argv, 0, b'{"result":{"panes":[]}}', b"")
+        return fake.run(argv, **kwargs)
+
+    monkeypatch.setattr(herdr, "linux_binary", lambda name: f"/fixture/{name}")
+    monkeypatch.setattr(herdr.subprocess, "run", run)
+    old = mailbox.Brief(**job.model_dump(), brief="Old job")
+    retry = mailbox.Brief(workspace=job.workspace, request_id="queued-123", brief="Queued retry")
+    assert dispatch_submit(old)["status"] == "approved"
+    target = mailbox.workspace(job.workspace)
+    in_pane(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    herdr.start(target, job, mailbox.workspace("oauth"))
+    assert dispatch_submit(retry) == {
+        "status": "queued", "request_id": retry.request_id, "duplicate": False, "error": "workspace_busy",
+    }
+    assert len(fake.commands) == 1
+    with pytest.raises(mailbox.Refusal, match="^not_running$"):
+        herdr.clear_stale(retry)
+    with pytest.raises(mailbox.Refusal, match="^unknown_request$"):
+        herdr.clear_stale(job.model_copy(update={"request_id": "unrelated-123"}))
+    with pytest.raises(mailbox.Refusal, match="^unknown_workspace$"):
+        herdr.clear_stale(job.model_copy(update={"workspace": "unrelated"}))
+    with pytest.raises(mailbox.Refusal, match="^herdr_pane_still_present$"):
+        herdr.clear_stale(job)
+    assert mailbox.result(job)["status"] == "running"
+
+    stopped = True
+    monkeypatch.setattr(sys, "argv", ["omo_jobs.py", "clear-stale", job.workspace, job.request_id])
+    assert omo_jobs.main() == 0
+    assert json.loads(capsys.readouterr().out) == {"status": "cleared", "request_id": job.request_id}
+    with mailbox.mailbox(target, read_only=True) as conn:
+        timestamps = conn.execute("SELECT claimed_at,finished_at FROM jobs WHERE request_id=?",
+                                  (job.request_id,)).fetchone()
+        assert all(timestamps)
+        launch = herdr.read_launch(conn, job)
+        assert (launch.state, launch.pane_id, launch.payload) == ("cleared", "pane-0", None)
+    stopped = False
+    assert herdr.clear_stale(job) == mailbox.result(job)
+    assert not wait(mailbox.Wait(**job.model_dump(), timeout_seconds=0))["timed_out"]
+    assert dispatch_submit(old)["status"] == "cleared"
+    fake.tabs.clear()
+    assert dispatch_submit(retry) == {
+        "status": "approved", "request_id": retry.request_id, "duplicate": True, "consumer": "herdr",
+    }
+    assert len(fake.commands) == 2
+    with mailbox.mailbox(target, read_only=True) as conn:
+        assert conn.execute("SELECT claimed_at,finished_at FROM jobs WHERE request_id=?",
+                            (job.request_id,)).fetchone() == timestamps
+
+
+@pytest.mark.parametrize("returncode,stdout", [
+    (1, b""), (0, b"garbage"), (0, b'{"result":{"panes":[{}]}}'),
+    (0, b'{"error":{"message":"wrong session"},"result":{"panes":[]}}'),
+])
+def test_clear_stale_refuses_unknown_runtime(job, monkeypatch, returncode, stdout):
+    approved, fingerprint = submit(job)
+    fake = HerdrFixture(count=1)
+    monkeypatch.setattr(herdr, "linux_binary", lambda name: f"/fixture/{name}")
+    monkeypatch.setattr(herdr.subprocess, "run", fake.run)
+    operator.launch_approved(args(job, "approve", herdr_session="route-1"), job, approved, fingerprint)
+    monkeypatch.setattr(herdr.subprocess, "run", lambda argv, **_: subprocess.CompletedProcess(argv, returncode, stdout))
+    with pytest.raises(mailbox.Refusal, match="^runtime_state_unknown$"):
+        herdr.clear_stale(job)
+    assert mailbox.result(job)["status"] == "running"
+
+
+def test_clear_stale_refuses_running_job_without_herdr_launch(job):
+    _, fingerprint = submit(job)
+    mailbox.claim(job, fingerprint)
+    with pytest.raises(mailbox.Refusal, match="^runtime_state_unknown$"):
+        herdr.clear_stale(job)
+    assert mailbox.result(job)["status"] == "running"
 
 
 def test_event_rejects_unbound_turn_and_settles_without_a_second_notification(job, tmp_path, monkeypatch):

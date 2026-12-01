@@ -21,7 +21,7 @@ from typing import Final, Literal
 from pydantic import BaseModel, ConfigDict
 
 from .directories import state_root
-from .mailbox import Approval, Refusal, Ticket, claim_in, mailbox
+from .mailbox import Approval, Refusal, Result, Ticket, claim_in, mailbox, result_in, workspace
 
 SCRIPT: Final = Path(__file__).resolve().parents[2] / "scripts" / "omo_jobs.py"
 LINUX_PATH: Final = "/usr/local/bin:/usr/bin:/bin"
@@ -37,7 +37,7 @@ class Pane:
 
 class Launch(BaseModel):
     model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
-    state: Literal["creating", "dispatched", "started", "complete", "failed"]
+    state: Literal["creating", "dispatched", "started", "complete", "failed", "cleared"]
     token: str
     context: str
     session_name: str | None
@@ -109,7 +109,10 @@ def _query(route: Route, *args: str) -> dict:
     if result.returncode:
         raise Refusal("herdr_command_failed")
     try:
-        response = json.loads(result.stdout)["result"]
+        envelope = json.loads(result.stdout)
+        if not isinstance(envelope, dict) or "error" in envelope:
+            raise ValueError
+        response = envelope["result"]
     except (ValueError, TypeError, KeyError, RecursionError):
         raise Refusal("invalid_herdr_response") from None
     if not isinstance(response, dict):
@@ -247,6 +250,48 @@ def start(target: Path, ticket: Ticket, profile: Path) -> Launch:
             os.fchdir(fd)
         conn.execute("UPDATE omo_launches SET state='started' WHERE request_id=?", (ticket.request_id,))
         return launch
+
+
+def _confirm_pane_gone(launch: Launch) -> None:
+    if (launch.state not in {"dispatched", "started"} or not launch.session_name
+            or not launch.workspace_id or not launch.tab_id or not launch.pane_id):
+        raise Refusal("runtime_state_unknown")
+    route = Route("OmO", launch.session_name)
+    try:
+        route.validate()
+        panes = _query(route, "pane", "list", "--workspace", launch.workspace_id).get("panes")
+    except (Refusal, OSError, subprocess.TimeoutExpired):
+        raise Refusal("runtime_state_unknown") from None
+    if not isinstance(panes, list) or any(
+        not isinstance(pane, dict)
+        or any(not isinstance(pane.get(key), str) or not pane[key] for key in ("pane_id", "tab_id"))
+        for pane in panes
+    ):
+        raise Refusal("runtime_state_unknown")
+    if any(pane["pane_id"] == launch.pane_id for pane in panes):
+        raise Refusal("herdr_pane_still_present")
+
+
+def clear_stale(ticket: Ticket) -> Result:
+    """Release only a stopped named Herdr launch, retaining both history rows."""
+    target = workspace(ticket.workspace)
+    with locked(target), mailbox(target) as conn:
+        current = result_in(conn, ticket)
+        if current["status"] == "cleared":
+            return current
+        if current["status"] != "running":
+            raise Refusal("not_running")
+        try:
+            launch = read_launch(conn, ticket)
+        except (Refusal, ValueError):
+            raise Refusal("runtime_state_unknown") from None
+        _confirm_pane_gone(launch)
+        conn.execute(
+            "UPDATE jobs SET state='cleared', finished_at=STRFTIME('%Y-%m-%d %H:%M:%f','now') WHERE request_id=?",
+            (ticket.request_id,),
+        )
+        conn.execute("UPDATE omo_launches SET state='cleared', payload=NULL WHERE request_id=?", (ticket.request_id,))
+        return Result(status="cleared", request_id=ticket.request_id)
 
 
 @contextmanager

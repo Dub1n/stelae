@@ -89,6 +89,7 @@ def parse_args() -> argparse.Namespace:
         "headless": "Review and run the approved brief without Herdr",
         "run": "Start a locally admitted Herdr job",
         "event": "Receive a correlated event from a running approved job",
+        "clear-stale": "Clear an exact job only after its Herdr pane is confirmed gone",
     }.items():
         command = commands.add_parser(name, help=help_text)
         command.add_argument("workspace")
@@ -104,6 +105,10 @@ def main() -> int:
     try:
         if args.operation == "tool":
             response = tool(args.tool)
+        elif args.operation == "clear-stale":
+            from stelae_lib.omo_jobs.herdr import clear_stale
+
+            response = clear_stale(jobs.Ticket(workspace=args.workspace, request_id=args.request_id))
         else:
             from stelae_lib.omo_jobs.operator import run
 

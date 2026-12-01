@@ -14,7 +14,7 @@ from .mailbox import MAX_BYTES, Refusal, Result, Ticket, Wait, mailbox, result_i
 
 BUFFER_COUNT: Final = 32
 MESSAGE_BYTES: Final = 1024
-STOP: Final = frozenset({"complete", "failed", "blocker", "needs_input"})
+STOP: Final = frozenset({"complete", "failed", "cleared", "blocker", "needs_input"})
 _SECRETS = re.compile(
     r"(?is)(?:-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)|"
     r"bearer\s+\S+|(?:sk-|ghp_|github_pat_|xox[baprs]-|whsec_)[\w/+=.-]+|"
