@@ -21,7 +21,7 @@ from stelae_lib.config_overlays import config_home, state_home
 from . import completion, herdr, slack
 from .directories import directory, profile
 from .launch_proof import HeadlessApproval, HeadlessLaunch
-from .mailbox import Approval, Refusal, Ticket, review, workspace
+from .mailbox import Approval, Refusal, Ticket, mailbox as open_mailbox, review, workspace
 from .runner_events import RunnerEvents
 from .runtime import collect, profile_env, review_for_approval
 from .wait import publish
@@ -77,11 +77,11 @@ def _agent_env(target: Path) -> dict[str, str]:
     return {**profile_env(target), "PATH": herdr.LINUX_PATH}
 
 
-def _profile(selection: str | None) -> Path:
+def _profile(selection: str | None, *, inherit_profile_mcp: bool = False) -> Path:
     if not selection:
         raise Refusal("omo_profile_required")
     target = workspace(selection)
-    if os.path.lexists(target / "agent" / "mcp.json"):
+    if os.path.lexists(target / "agent" / "mcp.json") and not inherit_profile_mcp:
         raise Refusal("omo_profile_contains_mcp_config")
     try:
         fd = os.open(target / "agent" / "auth.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -131,7 +131,11 @@ def launch_approved(args: argparse.Namespace, ticket: Ticket, payload: Approval,
         if notification.enabled() and not events.subscription_ready(target):
             raise Refusal("workspace_subscription_required")
     selection = args.profile_workspace
-    subscription = _profile(selection)
+    inherit_profile_mcp = bool(payload.get("inherit_profile_mcp"))
+    no_tools = bool(payload.get("no_tools") or getattr(args, "no_tools", False))
+    if inherit_profile_mcp and no_tools:
+        raise Refusal("inherit_profile_mcp_no_tools_conflict")
+    subscription = _profile(selection, inherit_profile_mcp=inherit_profile_mcp)
     recipient = slack.destination(args.slack_token_file, getattr(args, "slack_channel", None))
     binary = os.path.abspath(sys.executable)  # Keep the venv interpreter path, not its symlink target.
     env = {"PATH": herdr.LINUX_PATH, **_stelae_env()}
@@ -141,7 +145,7 @@ def launch_approved(args: argparse.Namespace, ticket: Ticket, payload: Approval,
     approved = herdr.Dispatch(ticket, payload, fingerprint, route, subscription,
                               str(recipient.path) if recipient else None,
                               recipient.channel if recipient else None,
-                              bool(payload.get("no_tools") or getattr(args, "no_tools", False)))
+                              no_tools)
     herdr.dispatch(target, approved, command)
     return {"status": "approved", "request_id": ticket.request_id, "consumer": "herdr"}
 
@@ -151,7 +155,14 @@ def _run_tui(args: argparse.Namespace, ticket: Ticket) -> NoReturn:
     herdr.managed()
     binary = herdr.linux_binary("omo")
     target = workspace(ticket.workspace).resolve(strict=True)
-    subscription = _profile(args.profile_workspace)
+    with open_mailbox(target, read_only=True) as conn:
+        pending = herdr.read_launch(conn, ticket)
+    if pending.payload is None:
+        raise Refusal("herdr_identity_mismatch")
+    inherit_profile_mcp = bool(pending.payload.get("inherit_profile_mcp"))
+    if inherit_profile_mcp and (pending.no_tools or bool(pending.payload.get("no_tools"))):
+        raise Refusal("inherit_profile_mcp_no_tools_conflict")
+    subscription = _profile(args.profile_workspace, inherit_profile_mcp=inherit_profile_mcp)
     launch = herdr.start(target, ticket, subscription)
     if launch.payload is None:
         raise Refusal("herdr_identity_mismatch")
@@ -195,10 +206,13 @@ def _headless(args: argparse.Namespace, ticket: Ticket) -> HeadlessResult:
     payload, fingerprint = review_for_approval(ticket)
     if workspace(ticket.workspace).resolve(strict=True) != target:
         raise Refusal("approval_mismatch")
-    subscription = _profile(args.profile_workspace)
+    no_tools = bool(payload.get("no_tools") or getattr(args, "no_tools", False))
+    inherit_profile_mcp = bool(payload.get("inherit_profile_mcp"))
+    if inherit_profile_mcp and no_tools:
+        raise Refusal("inherit_profile_mcp_no_tools_conflict")
+    subscription = _profile(args.profile_workspace, inherit_profile_mcp=inherit_profile_mcp)
     recipient = slack.destination(args.slack_token_file, getattr(args, "slack_channel", None))
     binary = herdr.linux_binary("omo")
-    no_tools = bool(payload.get("no_tools") or getattr(args, "no_tools", False))
     launch = HeadlessLaunch.claim(HeadlessApproval(target, ticket, fingerprint, payload["cwd"], recipient))
     output = None
     error = "omo_empty_result"

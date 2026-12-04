@@ -44,6 +44,7 @@ class Brief(Ticket):
     brief: BriefText
     no_tools: bool = False
     no_approve: bool = False
+    inherit_profile_mcp: bool = False
 
 
 class Wait(Ticket):
@@ -67,6 +68,7 @@ class Approval(DirectoryScope):
     brief: str
     no_tools: NotRequired[Literal[True]]
     no_approve: NotRequired[Literal[True]]
+    inherit_profile_mcp: NotRequired[Literal[True]]
 
 
 class _StoredApproval(Empty):
@@ -77,6 +79,7 @@ class _StoredApproval(Empty):
     brief: BriefText
     no_tools: bool = False
     no_approve: bool = False
+    inherit_profile_mcp: bool = False
 
     def payload(self) -> Approval:
         payload = Approval(kind=self.kind, brief=self.brief, **self.scope())
@@ -84,6 +87,8 @@ class _StoredApproval(Empty):
             payload["no_tools"] = True
         if self.no_approve:
             payload["no_approve"] = True
+        if self.inherit_profile_mcp:
+            payload["inherit_profile_mcp"] = True
         return payload
 
     def scope(self) -> DirectoryScope:
@@ -184,6 +189,8 @@ def _digest(text: str) -> str:
 
 
 def submit(job: Brief) -> Submission:
+    if job.no_tools and job.inherit_profile_mcp:
+        raise Refusal("inherit_profile_mcp_no_tools_conflict")
     try:
         selected = directory(job.workspace)
         target = profile(selected, create=True) if selected is not None else _scratch(job.workspace)
@@ -195,13 +202,16 @@ def submit(job: Brief) -> Submission:
         payload["no_tools"] = True
     if job.no_approve:
         payload["no_approve"] = True
+    if job.inherit_profile_mcp:
+        payload["inherit_profile_mcp"] = True
     encoded = json.dumps(payload, sort_keys=True, ensure_ascii=True)
     fingerprint = _digest(encoded)
     with mailbox(target) as conn:
         conn.execute("CREATE TABLE IF NOT EXISTS authorizations (request_id TEXT PRIMARY KEY, payload TEXT NOT NULL)")
         row = conn.execute("SELECT fingerprint, state FROM jobs WHERE request_id=?", (job.request_id,)).fetchone()
         if row:
-            legacy_match = (selected is None and not job.no_tools and not job.no_approve and row[0] == _digest(job.brief)
+            legacy_match = (selected is None and not job.no_tools and not job.no_approve
+                            and not job.inherit_profile_mcp and row[0] == _digest(job.brief)
                             and not conn.execute("SELECT 1 FROM authorizations WHERE request_id=?",
                                                  (job.request_id,)).fetchone())
             if row[0] != fingerprint and not legacy_match:

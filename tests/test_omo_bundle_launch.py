@@ -17,6 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from pydantic import ValidationError
 
 from stelae_lib.config_overlays import config_home, state_home
 from scripts import omo_jobs
@@ -47,6 +48,79 @@ def job(tmp_path, monkeypatch):
     state_home.cache_clear()
 
 
+def test_default_profile_mcp_guard_remains_enabled(job, monkeypatch):
+    approved, fingerprint = submit(job)
+    profile = mailbox.workspace("oauth")
+    (profile / "agent" / "mcp.json").write_text(
+        json.dumps({"mcpServers": {"unreviewed": {"command": "/bin/true"}}})
+    )
+
+    with pytest.raises(mailbox.Refusal, match="omo_profile_contains_mcp_config"):
+        operator.launch_approved(
+            args(job, "approve", herdr_session="route-1"), job, approved, fingerprint,
+        )
+
+
+def test_profile_mcp_inheritance_rejects_no_tools_before_queueing(job):
+    with pytest.raises(mailbox.Refusal, match="inherit_profile_mcp_no_tools_conflict"):
+        submit(job, no_tools=True, inherit_profile_mcp=True)
+    with pytest.raises(ValidationError):
+        mailbox.Brief(
+            **job.model_dump(),
+            brief="Discuss the fixture result",
+            inherit_profile_mcp="true",
+        )
+
+
+def test_profile_mcp_inheritance_changes_request_fingerprint(job):
+    submit(job)
+
+    with pytest.raises(mailbox.Refusal, match="request_conflict"):
+        submit(job, inherit_profile_mcp=True)
+
+
+def test_local_approval_rejects_effective_no_tools_with_profile_mcp_inheritance(job):
+    approved, fingerprint = submit(job, inherit_profile_mcp=True)
+
+    with pytest.raises(mailbox.Refusal, match="inherit_profile_mcp_no_tools_conflict"):
+        operator.launch_approved(
+            args(job, "approve", no_tools=True), job, approved, fingerprint,
+        )
+
+
+def test_profile_mcp_opt_in_launches_from_approved_target_with_exact_options(
+    job, tmp_path, monkeypatch,
+):
+    profile = mailbox.workspace("oauth")
+    (profile / "agent" / "mcp.json").write_text(
+        json.dumps({"mcpServers": {"reviewed": {"command": "/bin/true"}}})
+    )
+    approved, fingerprint = submit(job, no_approve=True, inherit_profile_mcp=True)
+    in_pane(monkeypatch)
+    monkeypatch.setattr(operator, "review_for_approval", lambda _: (approved, fingerprint))
+    monkeypatch.setattr(herdr, "linux_binary", lambda name: f"/fixture/{name}")
+    monkeypatch.setattr(herdr.subprocess, "run", HerdrFixture().run)
+
+    assert operator.run(args(job, "approve"))["status"] == "approved"
+    output = capture_exec(monkeypatch, tmp_path)
+    in_pane(monkeypatch)
+    with pytest.raises(ExecCalled):
+        operator.run(args(job, "run"))
+
+    assert Path(job.workspace) != profile
+    assert output.cwd == Path(job.workspace)
+    assert output.env["OMO_CODING_AGENT_DIR"] == str(profile / "agent")
+    assert output.argv == [
+        "/fixture/omo",
+        *operator.AGENT_FLAGS,
+        "--no-approve",
+        "-e",
+        str(operator.HOOK),
+        "--",
+        approved["brief"],
+    ]
+
+
 def args(ticket, operation, **overrides):
     fields = dict(operation=operation, workspace=ticket.workspace, request_id=ticket.request_id,
                   profile_workspace="oauth", herdr_workspace="OmO", herdr_session=None,
@@ -54,9 +128,10 @@ def args(ticket, operation, **overrides):
     return Namespace(**(fields | overrides))
 
 
-def submit(ticket, no_tools=False, no_approve=False):
+def submit(ticket, no_tools=False, no_approve=False, inherit_profile_mcp=False):
     mailbox.submit(mailbox.Brief(**ticket.model_dump(), brief="Discuss the fixture result",
-                                 no_tools=no_tools, no_approve=no_approve))
+                                 no_tools=no_tools, no_approve=no_approve,
+                                 inherit_profile_mcp=inherit_profile_mcp))
     return mailbox.review(ticket)
 
 

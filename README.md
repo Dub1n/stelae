@@ -47,7 +47,9 @@ source ~/.nvm/nvm.sh && make up           # start pm2 services
 Install optional MCP suites at any time with `python scripts/install_stelae_bundle.py`.
 For OmO worker jobs, see the opt-in [OmO bundle](bundles/omo/README.md).
 It supports local approval or one-time-enabled direct dispatch. Herdr is
-only needed to open interactive tabs.
+only needed to open interactive tabs. A reviewed worker can opt in to the
+configured profile's MCP servers with `inherit_profile_mcp: true`; see the
+bundle's launch and project-trust notes before using it.
 
 ### Validate
 

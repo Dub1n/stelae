@@ -21,6 +21,7 @@
           "request_id": {"type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{7,63}$"},
           "brief": {"type": "string", "minLength": 1, "maxLength": 4096},
           "no_tools": {"type": "boolean", "default": false, "description": "Opt out of tools for this job."},
+          "inherit_profile_mcp": {"type": "boolean", "default": false, "description": "Allow this worker to load MCP server configuration from the selected OAuth profile. Incompatible with no_tools."},
           "no_approve": {"type": "boolean", "default": false, "description": "Ignore project-local configuration for this job. By default OmO applies its normal project-trust rules."}
         },
         "required": ["workspace", "request_id", "brief"],

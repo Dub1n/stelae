@@ -68,6 +68,16 @@ extensions, project instructions, or API-key environment. Use the same Stelae
 config and state homes for the commands below as the custom server.
 Installing the bundle does not import existing profiles, mailboxes or credentials.
 
+By default, the selected OAuth profile must not contain `agent/mcp.json`.
+Set `inherit_profile_mcp: true` only when you want that worker to load the
+selected profile's MCP servers. This opt-in does not change the worker's target
+directory or project-trust behavior, and it cannot be combined with
+`no_tools: true`.
+
+If a brief was already queued without MCP inheritance, use a new request ID
+when resubmitting with the opt-in. Reusing an ID with different launch
+options is rejected.
+
 ### Start a worker directly from MCP
 
 **Herdr is required for direct dispatch.** Copy `dispatch.example.json` to
