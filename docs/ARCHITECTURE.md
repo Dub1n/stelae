@@ -283,7 +283,7 @@ Key takeaways:
 - **Tool overrides:** `ToolAggregationConfig.apply_overrides()` still updates `tool_overrides.json` with the aggregate’s `inputSchema`/`outputSchema`, so Codex sees descriptors that match the runtime behavior (tuple return when `structured_payload` exists, plain text when it does not).
 
 - The proxy records per-tool adapter state in `${TOOL_SCHEMA_STATUS_PATH}` (path set through `manifest.toolSchemaStatusPath`) and patches `${TOOL_OVERRIDES_PATH}` whenever call-path adaptation selects a different schema (e.g., persisting generic for text-only servers). After rerunning `make render-proxy` + restarting PM2, external clients see the updated schemas. `scripts/populate_tool_overrides.py --proxy-url <endpoint> --quiet` now runs during `scripts/restart_stelae.sh` so every restart reuses the freshly collected `tools/list` payload to ensure all downstream schemas are persisted; the script still supports per-server scans for development via `--servers`, and operators can opt out entirely for a given restart with `--skip-populate-overrides`. When invoking manually, export `PYTHONPATH=$STELAE_DIR` so the helper can import `stelae_lib`.
-- Facade fallback descriptors (`search`, `fetch`) remain available even if no downstream server supplies them, and they can also be overridden via the master block.
+- The proxy retains its `fetch` fallback but does not synthesize `search`. Local and remote discovery share the same effective tool descriptors, with the manifest and MCP response providing different envelopes.
 
 ### Catalog publication & Codex trust boundaries
 

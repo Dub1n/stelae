@@ -18,6 +18,17 @@ from tests._tool_override_test_helpers import (
 jsonschema = pytest.importorskip("jsonschema")
 
 
+def test_stdio_proxy_startup_defers_catalog_discovery(monkeypatch):
+    monkeypatch.setattr(hub, "TRANSPORT", "stdio")
+
+    def fail_if_probed(method, params=None):
+        raise AssertionError("stdio startup must not synchronously probe the proxy")
+
+    monkeypatch.setattr(hub, "_proxy_jsonrpc_sync", fail_if_probed)
+
+    assert hub._bootstrap_proxy_mode() is True
+
+
 @pytest.fixture(autouse=True)
 def _run_manage_tool_inline(monkeypatch):
     async def _inline_runner(func, *args, **kwargs):
@@ -27,41 +38,65 @@ def _run_manage_tool_inline(monkeypatch):
 
 
 @pytest.mark.anyio("asyncio")
-async def test_search_returns_static_hits(monkeypatch):
-    monkeypatch.setattr(hub, "STATIC_SEARCH_ENABLED", True)
+async def test_empty_proxy_catalog_does_not_expose_synthetic_search(monkeypatch):
+    async def fake_proxy_jsonrpc(method, params=None, *, read_timeout=None):
+        if method == "tools/list":
+            return {"tools": []}
+        return {}
 
-    invoked = False
+    hub._activate_proxy_handlers()
+    monkeypatch.setattr(hub, "PROXY_MODE", True)
+    monkeypatch.setattr(hub, "_proxy_jsonrpc", fake_proxy_jsonrpc)
 
-    async def fake_call(*args, **kwargs):
-        nonlocal invoked
-        invoked = True
-        return hub.CallResult(content=[], structured_content=None)
+    tools = await hub.app.list_tools()
 
-    monkeypatch.setattr(hub, "_call_upstream_tool", fake_call)
-
-    response = await hub.search("compliance")
-    data = json.loads(response)
-    results = data["results"]
-
-    assert len(results) == 3
-
-    ids = {item["id"] for item in results}
-    assert ids == {
-        "repo:docs/ARCHITECTURE.md",
-        "repo:dev/chat_gpt_connector_compliant_reference.md",
-        "repo:dev/compliance_handoff.md",
-    }
-
-    for entry in results:
-        assert entry["text"]
-        assert entry["metadata"]["snippet"]
-
-    assert invoked is False
+    assert tools == []
 
 
 @pytest.mark.anyio("asyncio")
-async def test_search_delegates_to_rg_when_static_disabled(monkeypatch, tmp_path):
-    monkeypatch.setattr(hub, "STATIC_SEARCH_ENABLED", False)
+async def test_catalog_poll_notifies_once_per_descriptor_change(monkeypatch):
+    descriptor = {
+        "name": "read_file",
+        "description": "Read file contents",
+        "inputSchema": {"type": "object"},
+    }
+    changed_descriptor = {**descriptor, "description": "Read a file"}
+    responses = [
+        {"tools": [descriptor]},
+        {"tools": [changed_descriptor]},
+    ]
+
+    class FakeSession:
+        def __init__(self):
+            self.notifications = []
+
+        async def send_notification(self, notification):
+            self.notifications.append(notification)
+
+    session = FakeSession()
+    tool = hub._convert_tool_descriptor(descriptor)
+    snapshot = hub._tool_catalog_key([tool])
+    monkeypatch.setattr(hub, "_CATALOG_SESSION", session)
+    monkeypatch.setattr(hub, "_CATALOG_SNAPSHOT", snapshot)
+
+    async def fake_proxy_jsonrpc(method, params=None, *, read_timeout=None):
+        assert method == "tools/list"
+        return responses.pop(0)
+
+    monkeypatch.setattr(hub, "_proxy_jsonrpc", fake_proxy_jsonrpc)
+
+    await hub._refresh_proxy_catalog()
+    await hub._refresh_proxy_catalog()
+
+    assert len(session.notifications) == 1
+    assert isinstance(
+        session.notifications[0].root,
+        types.ToolListChangedNotification,
+    )
+
+
+@pytest.mark.anyio("asyncio")
+async def test_search_delegates_to_rg(monkeypatch, tmp_path):
     monkeypatch.setattr(hub, "SEARCH_ROOT", tmp_path)
     monkeypatch.setattr(hub, "DEFAULT_SEARCH_PATHS", (str(tmp_path),))
 
@@ -200,6 +235,7 @@ async def test_proxy_mode_exposes_remote_catalog(monkeypatch):
                 "description": "List stack components",
             }
         if method == "resources/read":
+            assert params == {"uri": "grep://info"}
             return {
                 "contents": [
                     {
@@ -235,7 +271,7 @@ async def test_proxy_mode_exposes_remote_catalog(monkeypatch):
     assert messages.description == "List stack components"
     assert messages.messages[0].content.type == "text"
 
-    contents = await hub.app.read_resource("grep://info")
+    contents = await hub.app.read_resource(resources[0].uri)
     assert len(list(contents)) == 1
 
     call_result = await hub.app.call_tool("read_file", {"path": "README.md"})

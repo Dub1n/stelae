@@ -9,7 +9,7 @@ Stelae turns a local WSL workspace into a single MCP endpoint that desktop agent
 ## Highlights
 
 - One HTTP/SSE endpoint (the `Dub1n/mcp-proxy` fork) that aggregates filesystem, ripgrep, shell, memory, fetch, and catalog-driven custom tools.
-- FastMCP bridge (`scripts/stelae_streamable_mcp.py`) keeps stdio clients in sync with the proxy catalog and falls back to `search`/`fetch` when the proxy is down.
+- FastMCP bridge (`scripts/stelae_streamable_mcp.py`) keeps stdio clients in sync with the proxy catalog. Local and remote discovery use the same cached tool list without waiting for all downstream servers to start.
 - The starter bundle installs developer-friendly MCP servers without polluting tracked configs. Optional bundles can supply custom tool templates as well as server registrations.
 - Built-in `manage_stelae` MCP tool drives discovery, install, removal, and restarts entirely through MCP requests, so you can add servers surfaced by 1mcp without touching files or shell scripts.
 - Declarative overrides and aggregation fragments let you rename tools, tweak descriptions and schemas, hide duplicates, and wrap any downstream toolset into a single curated call so the catalog stays concise.
@@ -60,7 +60,7 @@ When the manifest lists the expected tools and PM2 shows the proxy, FastMCP brid
 
 ## Usage
 
-- **Render + restart:** Run `make render-proxy` after editing templates or catalog fragments, then `scripts/run_restart_stelae.sh --keep-pm2 --no-bridge --no-cloudflared` to rebuild, restart, and capture catalog drift. Add `--full` when you also need to push manifests to Cloudflare and restart the tunnel/worker.
+- **Render + restart:** Run `make render-proxy` after editing templates or catalog fragments, then `scripts/run_restart_stelae.sh --keep-pm2 --no-bridge --no-cloudflared` to rebuild, restart, and capture catalog drift. The updated Cloudflare worker forwards manifest requests to the same proxy; no separate manifest upload is needed.
 - **Start/stop services:** `make up` loads the PM2 ecosystem (proxy, bridge, MCP servers, optional cloudflared); `make down` stops them. Always `source ~/.nvm/nvm.sh` before PM2 commands.
 - **Local clients:** Point Codex or other MCP clients at the FastMCP bridge (`scripts/stelae_streamable_mcp.py`) with `STELAE_PROXY_BASE=http://127.0.0.1:9090`. The bridge automatically appends `/mcp` and loads `.env` / `${STELAE_CONFIG_HOME}/.env.local`.
 - **Remote access:** Configure `~/.cloudflared/config.yml` with the `stelae` tunnel, run it under PM2 (`pm2 start "cloudflared tunnel run stelae" --name cloudflared`), and verify `https://mcp.infotopology.xyz/.well-known/mcp/manifest.json` mirrors the local catalog.

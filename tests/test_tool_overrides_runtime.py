@@ -2,6 +2,7 @@ import json
 import os
 import socket
 import subprocess
+import sys
 import time
 import urllib.request
 from pathlib import Path
@@ -71,6 +72,7 @@ def test_manifest_and_tools_list_respect_overrides(tmp_path: Path) -> None:
                         "description": "Search across configured MCP servers.",
                     },
                     "fetch": {
+                        "name": "stelae_fetch",
                         "description": "Fetch a cached document by id.",
                     },
                 }
@@ -96,7 +98,13 @@ def test_manifest_and_tools_list_respect_overrides(tmp_path: Path) -> None:
             "serverName": "test",
             "toolOverridesPath": str(overrides_path)
         },
-        "mcpServers": {}
+        "mcpServers": {
+            "never_initializes": {
+                "type": "stdio",
+                "command": sys.executable,
+                "args": ["-c", "import sys; sys.stdin.buffer.read()"],
+            }
+        }
     }
     config_path = tmp_path / "config.json"
     config_path.write_text(json.dumps(config), encoding="utf-8")
@@ -117,15 +125,16 @@ def test_manifest_and_tools_list_respect_overrides(tmp_path: Path) -> None:
         manifest = _wait_for_manifest(manifest_url)
 
         tool_names = {tool["name"] for tool in manifest.get("tools", [])}
-        assert "stelae_search" in tool_names
-        assert "search" not in tool_names
+        assert tool_names == {"stelae_fetch"}
 
-        search_tool = next(tool for tool in manifest["tools"] if tool["name"] == "stelae_search")
-        assert search_tool.get("description") == "Search across configured MCP servers."
+        assert manifest["tools"][0]["description"] == "Fetch a cached document by id."
 
         tools_list = _fetch_json(f"{base_url}/tools/list")
-        listed_names = {tool["name"] for tool in tools_list.get("tools", [])}
-        assert "stelae_search" in listed_names
+        assert tools_list["tools"] == manifest["tools"]
+        rpc_list = _post_json(f"{base_url}/mcp", {"jsonrpc": "2.0", "id": "list", "method": "tools/list"})
+        assert rpc_list["result"]["tools"] == manifest["tools"]
+        initialized = _post_json(f"{base_url}/mcp", {"jsonrpc": "2.0", "id": "init", "method": "initialize"})
+        assert initialized["result"]["capabilities"]["tools"]["listChanged"]
 
         rpc_response = _post_json(
             f"{base_url}/mcp",
@@ -134,8 +143,8 @@ def test_manifest_and_tools_list_respect_overrides(tmp_path: Path) -> None:
                 "id": "1",
                 "method": "tools/call",
                 "params": {
-                    "name": "stelae_search",
-                    "arguments": {"query": "status"}
+                    "name": "stelae_fetch",
+                    "arguments": {"id": "repo:docs/SPEC-v1.md"}
                 }
             },
         )

@@ -150,7 +150,7 @@ Usage: $(basename "$0") [options]
   --no-watchdog             Skip starting the public tunnel watchdog
   --keep-pm2                Do not 'pm2 kill'; just (re)start managed apps
   --skip-proxy-build        Reuse existing proxy binary (fails if missing/stale)
-  --full                    Also push manifest to Cloudflare KV and deploy worker
+  --full                    Also deploy the Cloudflare worker
   --skip-populate-overrides Do not auto-refresh config/tool_overrides.json
   --legacy-catalog          Force STELAE_USE_INTENDED_CATALOG=0 for this run
   --intended-catalog        Force STELAE_USE_INTENDED_CATALOG=1 for this run
@@ -594,14 +594,6 @@ log "Local probe: tools/list → names (first 40)"
 curl --max-time "$CURL_MAX_TIME" -s "http://127.0.0.1:${PROXY_PORT}/mcp" -H 'Content-Type: application/json' \
   --data '{"jsonrpc":"2.0","id":"T","method":"tools/list"}' \
 | jq -r '.result.tools[].name' | sort | nl | sed -n '1,40p' || true
-
-if [ "$FULL_REDEPLOY" -eq 1 ]; then
-  log "Full redeploy: pushing manifest to Cloudflare KV"
-  (
-    cd "$STELAE_DIR"
-    PORT="$PROXY_PORT" bash scripts/push_manifest_to_kv.sh
-  ) || warn "push_manifest_to_kv.sh failed; continuing"
-fi
 
 # start cloudflared only when local is warm -----------------------------------
 if [ "$START_CLOUDFLARED" -eq 1 ]; then

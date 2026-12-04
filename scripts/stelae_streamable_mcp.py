@@ -15,11 +15,13 @@ from pathlib import Path
 from types import MethodType
 from typing import Any, Dict, Iterable, List, Sequence
 
+import anyio
 import httpx
 from mcp import types
 from mcp.client.sse import sse_client
 from mcp.client.session import ClientSession
 from mcp.server import FastMCP
+from mcp.server.lowlevel import NotificationOptions
 
 from stelae_lib.config_overlays import config_home, load_layered_env
 from stelae_lib.integrator.core import StelaeIntegratorService
@@ -56,6 +58,7 @@ DEFAULT_SEARCH_MAX_RESULTS = 50
 DEFAULT_FETCH_MAX_LENGTH = 5000
 DEFAULT_SSE_TIMEOUT = 10.0
 DEFAULT_SSE_READ_TIMEOUT = 120.0
+CATALOG_POLL_INTERVAL = 2.0
 
 PROXY_BASE = os.getenv("STELAE_PROXY_BASE", DEFAULT_PROXY_BASE).rstrip("/")
 SEARCH_ROOT = Path(os.getenv("STELAE_SEARCH_ROOT", os.getcwd())).resolve()
@@ -74,7 +77,6 @@ SSE_TIMEOUT = float(
 SSE_READ_TIMEOUT = float(
     os.getenv("STELAE_STREAMABLE_SSE_READ_TIMEOUT", str(DEFAULT_SSE_READ_TIMEOUT))
 )
-STATIC_SEARCH_ENABLED = os.getenv("STELAE_STREAMABLE_STATIC_SEARCH", "1") != "0"
 PROXY_SYNC_TIMEOUT = float(os.getenv("STELAE_STREAMABLE_SYNC_TIMEOUT", "10.0"))
 PROXY_CALL_TIMEOUT = float(
     os.getenv("STELAE_STREAMABLE_PROXY_CALL_TIMEOUT", str(SSE_READ_TIMEOUT))
@@ -134,33 +136,7 @@ def _append_debug_record(tool: str, arguments: Any, result: Any) -> None:
 
 TRANSPORT = os.getenv("STELAE_STREAMABLE_TRANSPORT", "streamable-http")
 MANAGE_TOOL_NAME = "manage_stelae"
-MANAGE_TOOL_DESCRIPTOR: Dict[str, Any] = {
-    "name": MANAGE_TOOL_NAME,
-    "description": (
-        "Install, remove, or reconcile downstream MCP servers discovered by 1mcp. "
-        "Every call must provide {'operation': '<name>', 'params': {...}}."
-    ),
-    "inputSchema": {
-        "type": "object",
-        "properties": {
-            "operation": {
-                "type": "string",
-                "description": "Operation enum such as discover_servers, install_server, remove_server, run_reconciler.",
-            },
-            "params": {
-                "type": "object",
-                "description": "Optional parameters for the selected operation (use {} when not required).",
-            },
-        },
-        "required": ["operation"],
-    },
-    "annotations": {
-        "title": "Stelae Stack Manager",
-        "destructiveHint": True,
-    },
-}
 _MANAGE_SERVICE: StelaeIntegratorService | None = None
-_MANAGE_TOOL_AVAILABLE = False
 
 
 async def _asyncio_to_thread(func, *args, **kwargs):
@@ -233,55 +209,6 @@ app = FastMCP(
 )
 
 
-@dataclass(frozen=True)
-class StaticSearchHit:
-    id: str
-    title: str
-    text: str
-    url: str
-    snippet: str
-
-
-STATIC_SEARCH_HITS: Sequence[StaticSearchHit] = (
-    StaticSearchHit(
-        id="repo:docs/ARCHITECTURE.md",
-        title="ARCHITECTURE.md",
-        text="End-to-end description of the Stelae MCP stack, config files, and aggregation helpers.",
-        url="stelae://repo/docs/ARCHITECTURE.md",
-        snippet="Architecture doc outlines the MCP handshake, override flow, aggregation helper, and operations runbook.",
-    ),
-    StaticSearchHit(
-        id="repo:dev/chat_gpt_connector_compliant_reference.md",
-        title="chat_gpt_connector_compliant_reference.md",
-        text="Reference catalog consolidating manifest, initialize, and search requirements for ChatGPT connectors.",
-        url="stelae://repo/dev/chat_gpt_connector_compliant_reference.md",
-        snippet="Reference doc captures the minimal search/fetch tool set plus example payloads used by compliant servers.",
-    ),
-    StaticSearchHit(
-        id="repo:dev/compliance_handoff.md",
-        title="compliance_handoff.md",
-        text="Action plan enumerating remediation steps to align the Stelae MCP endpoint with ChatGPT verification.",
-        url="stelae://repo/dev/compliance_handoff.md",
-        snippet="Handoff describes trimming initialize/tools.list outputs and delivering deterministic search hits for validation.",
-    ),
-)
-
-
-def _static_search_results() -> List[Dict[str, Any]]:
-    results: List[Dict[str, Any]] = []
-    for hit in STATIC_SEARCH_HITS:
-        results.append(
-            {
-                "id": hit.id,
-                "title": hit.title,
-                "text": hit.text,
-                "url": hit.url,
-                "metadata": {"snippet": hit.snippet},
-            }
-        )
-    return results
-
-
 @dataclass(slots=True)
 class CallResult:
     """Lightweight representation of an upstream CallToolResult."""
@@ -347,6 +274,8 @@ def _relative_repo_path(file_path: str) -> str:
 _RPC_COUNTER = itertools.count(1)
 _PROMPT_DESCRIPTIONS: dict[str, str | None] = {}
 PROXY_MODE = False
+_CATALOG_SESSION: Any | None = None
+_CATALOG_SNAPSHOT: tuple[str, ...] | None = None
 
 
 def _next_rpc_id(method: str) -> str:
@@ -612,8 +541,7 @@ def _convert_prompt_message(payload: Dict[str, Any]) -> types.PromptMessage:
     return types.PromptMessage.model_validate(message_data)
 
 
-async def _proxy_list_tools(self: FastMCP) -> list[types.Tool]:
-    global _MANAGE_TOOL_AVAILABLE
+async def _read_proxy_tools() -> list[types.Tool]:
     result = await _proxy_jsonrpc("tools/list")
     raw_tools = result.get("tools")
     tools_by_name: dict[str, types.Tool] = {}
@@ -623,19 +551,27 @@ async def _proxy_list_tools(self: FastMCP) -> list[types.Tool]:
                 continue
             try:
                 tool = _convert_tool_descriptor(descriptor)
-            except Exception as exc:
+            except (TypeError, ValueError) as exc:
                 LOGGER.warning("Skipping proxy tool descriptor due to error: %s", exc)
                 continue
             tools_by_name[tool.name] = tool
-    if not tools_by_name:
-        for tool in (_local_search_tool(), _local_fetch_tool()):
-            tools_by_name[tool.name] = tool
-    if MANAGE_TOOL_NAME in tools_by_name:
-        _MANAGE_TOOL_AVAILABLE = True
-    else:
-        _MANAGE_TOOL_AVAILABLE = False
-        tools_by_name[MANAGE_TOOL_NAME] = _local_manage_tool_descriptor()
     return sorted(tools_by_name.values(), key=lambda tool: tool.name)
+
+
+def _tool_catalog_key(tools: list[types.Tool]) -> tuple[str, ...]:
+    return tuple(json.dumps(tool.model_dump(mode="json", exclude_none=True), sort_keys=True) for tool in tools)
+
+
+async def _proxy_list_tools(self: FastMCP) -> list[types.Tool]:
+    global _CATALOG_SESSION, _CATALOG_SNAPSHOT
+    tools = await _read_proxy_tools()
+    if TRANSPORT == "stdio":
+        try:
+            _CATALOG_SESSION = self._mcp_server.request_context.session
+        except LookupError:
+            _CATALOG_SESSION = None
+        _CATALOG_SNAPSHOT = _tool_catalog_key(tools)
+    return tools
 
 
 async def _proxy_call_tool(
@@ -749,7 +685,7 @@ async def _proxy_list_resources(self: FastMCP) -> list[types.Resource]:
 async def _proxy_read_resource(
     self: FastMCP, uri: str
 ) -> Iterable[types.ResourceContents]:
-    result = await _proxy_jsonrpc("resources/read", {"uri": uri})
+    result = await _proxy_jsonrpc("resources/read", {"uri": str(uri)})
     raw_contents = result.get("contents")
     contents: list[types.ResourceContents] = []
     if isinstance(raw_contents, list):
@@ -789,6 +725,11 @@ def _activate_proxy_handlers() -> None:
 
 
 def _bootstrap_proxy_mode() -> bool:
+    if TRANSPORT == "stdio":
+        _activate_proxy_handlers()
+        LOGGER.info("Proxy catalog bridging enabled; catalog discovery is deferred")
+        return True
+
     try:
         probe = _proxy_jsonrpc_sync("tools/list")
         tools = probe.get("tools")
@@ -803,16 +744,12 @@ def _bootstrap_proxy_mode() -> bool:
 
 
 def _register_fallback_tools() -> None:
-    global search, fetch
-    search = app.tool(
-        name="search",
-        description="Connector-compliant source search over the workspace.",
-    )(search)
+    global fetch
     fetch = app.tool(
         name="fetch",
         description="Connector-compliant fetch built atop the fetch servers.",
     )(fetch)
-    LOGGER.info("Fallback search/fetch tools registered")
+    LOGGER.info("Fallback fetch tool registered")
 
 
 def _is_manage_tool(name: str) -> bool:
@@ -846,17 +783,66 @@ def _run_manage_operation(operation: str, params: Dict[str, Any]) -> Dict[str, A
     return service.run(operation, params)
 
 
-def _local_manage_tool_descriptor() -> types.Tool:
-    return _convert_tool_descriptor(json.loads(json.dumps(MANAGE_TOOL_DESCRIPTOR)))
-
-
 def _initialize_bridge() -> None:
     global PROXY_MODE
     if _bootstrap_proxy_mode():
         PROXY_MODE = True
+        if TRANSPORT == "stdio":
+            _enable_tool_list_changed()
     else:
         PROXY_MODE = False
         _register_fallback_tools()
+
+
+def _enable_tool_list_changed() -> None:
+    server = app._mcp_server
+    create_options = server.create_initialization_options
+    server.create_initialization_options = MethodType(
+        lambda self: create_options(
+            notification_options=NotificationOptions(tools_changed=True)
+        ),
+        server,
+    )
+
+
+async def _poll_proxy_catalog() -> None:
+    while True:
+        await anyio.sleep(CATALOG_POLL_INTERVAL)
+        await _refresh_proxy_catalog()
+
+
+async def _refresh_proxy_catalog() -> None:
+    global _CATALOG_SNAPSHOT
+    if _CATALOG_SESSION is None or _CATALOG_SNAPSHOT is None:
+        return
+    previous = _CATALOG_SNAPSHOT
+    try:
+        with anyio.fail_after(CATALOG_POLL_INTERVAL):
+            snapshot = _tool_catalog_key(await _read_proxy_tools())
+    except (RuntimeError, TimeoutError) as exc:
+        LOGGER.debug("Proxy catalog poll failed: %s", exc)
+        return
+    if _CATALOG_SESSION is not None and previous == _CATALOG_SNAPSHOT and snapshot != previous:
+        _CATALOG_SNAPSHOT = snapshot
+        await _CATALOG_SESSION.send_notification(
+            types.ServerNotification(root=types.ToolListChangedNotification())
+        )
+
+
+_RUN_STDIO_ASYNC = app.run_stdio_async
+
+
+async def _run_stdio_with_catalog_poll(self: FastMCP) -> None:
+    async with anyio.create_task_group() as task_group:
+        task_group.start_soon(_poll_proxy_catalog)
+        try:
+            await _RUN_STDIO_ASYNC()
+        finally:
+            task_group.cancel_scope.cancel()
+
+
+if TRANSPORT == "stdio":
+    app.run_stdio_async = MethodType(_run_stdio_with_catalog_poll, app)
 
 
 async def search(
@@ -870,9 +856,6 @@ async def search(
     query = query.strip()
     if not query:
         return json.dumps({"results": []})
-
-    if STATIC_SEARCH_ENABLED:
-        return json.dumps({"results": _static_search_results()}, ensure_ascii=False)
 
     effective_paths = _coerce_paths(paths)
     max_results = max(1, min(max_results, SEARCH_MAX_RESULTS))

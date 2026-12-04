@@ -37,7 +37,7 @@ Tracked templates live under `config/`; human-edited overlays and bundle data li
 | Strata MCP | local | stdio | `${STRATA_BIN}` | Progressive discovery / intent routing (starter bundle). |
 | Fetch MCP | local | HTTP | `${LOCAL_BIN}/mcp-server-fetch` | Canonical `fetch`. |
 | Scrapling MCP | local | stdio | `uvx scrapling-fetch-mcp --stdio` | Scrapling fetcher (basic/stealth/max-stealth) adapted by the proxy. |
-| FastMCP bridge | default | streamable HTTP (`/mcp`) / stdio | `python -m scripts.stelae_streamable_mcp` | Exposes the full catalog to desktop agents; falls back to local search/fetch if the proxy is unavailable. |
+| FastMCP bridge | default | streamable HTTP (`/mcp`) / stdio | `python -m scripts.stelae_streamable_mcp` | Exposes the proxy catalog to desktop agents; stdio does not wait for proxy discovery during initialization. |
 | 1mcp agent | default | stdio | `${ONE_MCP_BIN} --transport stdio` | Discovers nearby MCP servers and writes `${STELAE_DISCOVERY_PATH}` (defaults to `${STELAE_STATE_HOME}/discovered_servers.json`). |
 | Custom tools MCP | default | stdio | `${PYTHON} ${STELAE_DIR}/scripts/custom_tools_server.py` | Wraps scripts listed in `${STELAE_CONFIG_HOME}/custom_tools.json`. |
 
@@ -96,7 +96,7 @@ Logs land under `logs/` (see `ecosystem.config.js`). Always source NVM before to
 
 ### Restart helper
 
-`scripts/run_restart_stelae.sh --keep-pm2 --no-bridge --no-cloudflared` rebuilds the proxy, re-renders configs, restarts the PM2 fleet, and captures catalog drift. Pass `--full` when you also need to push manifests to Cloudflare KV and restart the tunnel/worker. The helper prints per-process summaries (e.g., `pm2 ensure cloudflared: status=errored -> delete+start`). Override behavior via `STELAE_RESTART_ARGS`. Use `--skip-proxy-build` to reuse an existing `build/mcp-proxy` (only when the stamp matches the current proxy commit); otherwise the script rebuilds and stamps the binary.
+`scripts/run_restart_stelae.sh --keep-pm2 --no-bridge --no-cloudflared` rebuilds the proxy, re-renders configs, restarts the PM2 fleet, and captures catalog drift. Pass `--full` when you also need to deploy the Cloudflare worker. The helper prints per-process summaries (e.g., `pm2 ensure cloudflared: status=errored -> delete+start`). Override behavior via `STELAE_RESTART_ARGS`. Use `--skip-proxy-build` to reuse an existing `build/mcp-proxy` (only when the stamp matches the current proxy commit); otherwise the script rebuilds and stamps the binary.
 
 ### FastMCP bridge and local consumers
 
@@ -115,7 +115,7 @@ startup_timeout_sec = 30
 tool_timeout_sec = 180
 ```
 
-Keep `STELAE_PROXY_BASE` pointed at the bare origin; the bridge appends `/mcp` internally and falls back to minimal `search`/`fetch` tooling if the handshake fails.
+Keep `STELAE_PROXY_BASE` pointed at the bare origin; the bridge appends `/mcp` internally. The stdio bridge requests the current catalog when the client lists tools.
 
 ## Catalog, Aggregations, and Custom Tools
 
@@ -189,7 +189,7 @@ check that `prompts/list` no longer contains `examples` and that a
 }
 ```
 
-After editing `custom_tools.json`, rerun `make render-proxy` and restart PM2 so the manifest picks up the changes. Legacy `search`/`fetch` fallbacks stay disabled through config-home overrides.
+After editing `custom_tools.json`, rerun `make render-proxy` and restart PM2 so both discovery surfaces pick up the changes. The facade `fetch` fallback can be disabled through config-home overrides.
 
 #### Installed command-tool bundles
 
@@ -309,9 +309,19 @@ curl -skI https://mcp.infotopology.xyz/stream
 
 ### Local vs remote consumers
 
-- Remote agents (ChatGPT, etc.) use the Cloudflare manifest.
-- Local MCP clients hit `http://localhost:${PROXY_PORT:-9090}` for the same catalog.
-- The FastMCP bridge automatically loads `.env` + `${STELAE_CONFIG_HOME}/.env.local` so MCP helpers see the same env values the proxy uses. If the proxy handshake fails the bridge drops to fallback `search`/`fetch`; restart `stelae-bridge` via PM2 to recover.
+- The origin manifest, `/tools/list`, and MCP `tools/list` read the same tool snapshot. On installations that use the optional Cloudflare manifest worker, update that worker to forward manifest requests to the origin instead of serving an independent KV catalog.
+- For a protected ingress that forwards only `/mcp`, remote clients use MCP `tools/list`. A denied or unrouted public manifest is expected; do not widen Access or tunnel rules to expose it. A proxy-only change reaches the local relay and the protected remote endpoint through the shared origin, without redeploying the edge worker or restarting the tunnel.
+- The proxy seeds discovery from `${STELAE_STATE_HOME}/tool_catalog_cache.json`, reapplies current visibility rules, and replaces each server's cached entries when it registers or announces a tool-list change. Discovery does not wait for registration. An explicitly removed server is omitted; cached tools from a configured but unavailable server report an unavailable backend when called.
+- Initial downstream setup has a five-second deadline. Optional servers that fail startup retry with backoff. Required servers retain the explicit `panicIfInvalid` policy.
+- The stdio bridge connects to the local proxy on demand and checks for catalog changes while the MCP session is open. It relays tool-list change notifications without requiring a reconnect. Neither catalog injects a synthetic `search` tool; use the actual search tools exposed by the installed servers, such as `grep`.
+
+For a shared-origin rollout, build the matching proxy fork, regenerate the
+runtime overrides, and restart the proxy. Reconnect local OmO with
+`/mcp reconnect stelae`, then run `/mcp test stelae`. If the OmO worker bundle
+schema changed, refresh that bundle before restarting and rescan the MCP app
+in any remote client that caches tool definitions. Check `tools/list` parity
+at the origin and verify authenticated `tools/list` from the remote client;
+an anonymous denial proves the access gate, not authenticated discovery.
 
 ## Validation and Diagnostics
 

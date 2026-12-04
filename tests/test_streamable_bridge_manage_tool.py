@@ -1,31 +1,18 @@
-import types as py_types
-
 import pytest
 
 import scripts.stelae_streamable_mcp as bridge
 
 
-def _stub_tool(name: str) -> py_types.SimpleNamespace:
-    return py_types.SimpleNamespace(name=name)
-
-
 @pytest.mark.anyio("asyncio")
-async def test_manage_tool_injected_when_proxy_catalog_is_empty(monkeypatch):
+async def test_manage_tool_is_not_advertised_when_absent_from_proxy_catalog(monkeypatch):
     async def fake_rpc(method, *_, **__):
         assert method == "tools/list"
         return {"tools": []}
 
-    sentinel_manage = _stub_tool("manage_stelae")
-
     monkeypatch.setattr(bridge, "_proxy_jsonrpc", fake_rpc)
-    monkeypatch.setattr(bridge, "_local_manage_tool_descriptor", lambda: sentinel_manage)
-    monkeypatch.setattr(bridge, "_local_search_tool", lambda: _stub_tool("search"), raising=False)
-    monkeypatch.setattr(bridge, "_local_fetch_tool", lambda: _stub_tool("fetch"), raising=False)
-    bridge._MANAGE_TOOL_AVAILABLE = True
 
     tools = await bridge._proxy_list_tools(bridge.app)
-    assert sentinel_manage in tools
-    assert bridge._MANAGE_TOOL_AVAILABLE is False
+    assert tools == []
 
 
 @pytest.mark.anyio("asyncio")
@@ -43,12 +30,10 @@ async def test_manage_tool_detected_when_proxy_catalog_contains_entry(monkeypatc
         }
 
     monkeypatch.setattr(bridge, "_proxy_jsonrpc", fake_rpc)
-    bridge._MANAGE_TOOL_AVAILABLE = False
 
     tools = await bridge._proxy_list_tools(bridge.app)
     names = [tool.name for tool in tools]
     assert names.count("manage_stelae") == 1
-    assert bridge._MANAGE_TOOL_AVAILABLE is True
 
 
 @pytest.mark.anyio("asyncio")
@@ -63,14 +48,10 @@ async def test_manage_tool_calls_always_short_circuit(monkeypatch):
     monkeypatch.setattr(bridge, "_call_manage_tool", fake_manage)
     monkeypatch.setattr(bridge, "_proxy_jsonrpc", fake_rpc)
 
-    # Short-circuit path (not advertised by proxy)
-    bridge._MANAGE_TOOL_AVAILABLE = False
     content, metadata = await bridge._proxy_call_tool(bridge.app, "manage_stelae", {"operation": "list_discovered_servers"})
     assert metadata["result"]["operation"] == "list_discovered_servers"
     assert content[0].text == "local"
 
-    # Even when the proxy advertises the tool we keep the call local to avoid restart drops
-    bridge._MANAGE_TOOL_AVAILABLE = True
     content, metadata = await bridge._proxy_call_tool(bridge.app, "manage_stelae", {"operation": "discover_servers"})
     assert metadata["result"]["operation"] == "discover_servers"
     assert content[0].text == "local"
