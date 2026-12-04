@@ -82,10 +82,13 @@ class Notice:
     ticket: Ticket
     state: Terminal
     channel: str
+    followup_id: str | None = None
 
 
 def _post(token: str, notice: Notice, send: Callable[[str, bytes], tuple[int, bytes]]) -> None:
-    payload = {"channel": notice.channel, "text": f"OMO_JOB_FINISHED {notice.ticket.request_id} {notice.state}",
+    text = (f"OMO_FOLLOWUP_FINISHED {notice.ticket.request_id} {notice.followup_id} {notice.state}"
+            if notice.followup_id else f"OMO_JOB_FINISHED {notice.ticket.request_id} {notice.state}")
+    payload = {"channel": notice.channel, "text": text,
                "unfurl_links": False, "unfurl_media": False, "parse": "none"}
     try:
         status, body = send(token, json.dumps(payload).encode("ascii"))
@@ -104,6 +107,7 @@ class Delivery:
     ticket: Ticket
     target: Path
     state: Terminal
+    followup_id: str | None = None
 
 
 def notify(delivery: Delivery, recipient: Destination | None) -> str:
@@ -111,8 +115,8 @@ def notify(delivery: Delivery, recipient: Destination | None) -> str:
         return "slack_token_not_configured"
     try:
         token = _credential(recipient.path)
-        receipt = _claim(delivery.target, delivery.ticket.request_id, delivery.state)
-        _post(token, Notice(delivery.ticket, delivery.state, recipient.channel), _transport)
+        receipt = _claim(delivery.target, delivery.followup_id or delivery.ticket.request_id, delivery.state)
+        _post(token, Notice(delivery.ticket, delivery.state, recipient.channel, delivery.followup_id), _transport)
         # An attempt is not proof of acceptance; record the receipt only after Slack confirms.
         with os.fdopen(os.open(receipt, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW), "w", encoding="ascii") as log:
             log.write("accepted\n")

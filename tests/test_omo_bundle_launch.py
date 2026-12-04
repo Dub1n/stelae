@@ -3,16 +3,24 @@
 from __future__ import annotations
 
 import base64
+import fcntl
 import hashlib
 import io
 import json
 import os
+import pty
+import select
 import shlex
 import shutil
+import signal
+import sqlite3
 import subprocess
 import sys
+import termios
+import threading
 import time
 from argparse import Namespace
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -113,6 +121,8 @@ def test_profile_mcp_opt_in_launches_from_approved_target_with_exact_options(
     assert output.argv == [
         "/fixture/omo",
         *operator.AGENT_FLAGS,
+        "--permission-preset",
+        "auto",
         "--no-approve",
         "-e",
         str(operator.HOOK),
@@ -128,9 +138,10 @@ def args(ticket, operation, **overrides):
     return Namespace(**(fields | overrides))
 
 
-def submit(ticket, no_tools=False, no_approve=False, inherit_profile_mcp=False):
+def submit(ticket, no_tools=False, no_approve=False, auto_permission_preset=False, inherit_profile_mcp=False):
     mailbox.submit(mailbox.Brief(**ticket.model_dump(), brief="Discuss the fixture result",
                                  no_tools=no_tools, no_approve=no_approve,
+                                 auto_permission_preset=auto_permission_preset,
                                  inherit_profile_mcp=inherit_profile_mcp))
     return mailbox.review(ticket)
 
@@ -191,16 +202,19 @@ def capture_exec(monkeypatch, tmp_path):
         raise ExecCalled(binary)
 
     monkeypatch.setattr(os, "execve", execve)
+    monkeypatch.setattr(operator, "_wait_for_worker", lambda argv, env: execve(argv[0], argv, env))
     return result
 
 
-@pytest.mark.parametrize("direct,no_tools", [(True, False), (False, True)])
+@pytest.mark.parametrize("direct,no_tools,auto_permission_preset", [
+    (True, False, False), (True, False, True), (False, True, False),
+])
 @pytest.mark.parametrize("no_approve", [False, True])
 def test_launch_creates_no_focus_workspace_and_consumes_one_exact_pane(
-    job, tmp_path, monkeypatch, direct, no_tools, no_approve,
+    job, tmp_path, monkeypatch, direct, no_tools, no_approve, auto_permission_preset,
 ):
     fake = HerdrFixture()
-    approved, fingerprint = submit(job, no_tools, no_approve)
+    approved, fingerprint = submit(job, no_tools, no_approve, auto_permission_preset)
     if not direct:
         in_pane(monkeypatch, HERDR_PANE_ID="caller-pane", HERDR_TAB_ID="caller-tab")
         monkeypatch.setattr(operator, "review_for_approval", lambda _: (approved, fingerprint))
@@ -228,7 +242,10 @@ def test_launch_creates_no_focus_workspace_and_consumes_one_exact_pane(
     with pytest.raises(ExecCalled):
         operator.run(args(job, "run"))
     assert output.cwd == Path(job.workspace)
-    assert output.argv[output.argv.index("--permission-preset") + 1] == "auto"
+    if not direct or auto_permission_preset:
+        assert output.argv[output.argv.index("--permission-preset") + 1] == "auto"
+    else:
+        assert "--permission-preset" not in output.argv
     assert output.argv[output.argv.index("--model") + 1] == operator.MODEL
     assert "--no-model-fallback" in output.argv
     assert "--tools" not in output.argv and "--permission" not in output.argv
@@ -389,6 +406,90 @@ def test_clear_stale_refuses_running_job_without_herdr_launch(job):
     assert mailbox.result(job)["status"] == "running"
 
 
+@pytest.mark.parametrize("outcome", ["exit", "cancel", "settled", "unavailable"])
+def test_named_worker_exit_via_run_command(job, tmp_path, monkeypatch, outcome):
+    fake = HerdrFixture(count=1)
+    approved, fingerprint = submit(job)
+    with monkeypatch.context() as patch:
+        patch.setattr(herdr, "linux_binary", lambda name: f"/fixture/{name}")
+        patch.setattr(herdr.subprocess, "run", fake.run)
+        operator.launch_approved(args(job, "approve", herdr_session="route-1"), job, approved, fingerprint)
+    queued = job.model_copy(update={"request_id": "queued-123"})
+    _, queued_fingerprint = submit(queued)
+    target = mailbox.workspace(job.workspace)
+    in_pane(monkeypatch)
+    # A disposable executable, found the same way as the real OmO binary.
+    worker = tmp_path / ".local/bin/omo"
+    worker.parent.mkdir(parents=True)
+    worker.write_text(f"""#!{sys.executable}
+import json, os, signal, subprocess
+env = os.environ
+event = dict(token=env["STELAE_OMO_TOKEN"], pane_id=env["HERDR_PANE_ID"],
+             session_id="fixture", input_id="fixture", initial_turn=0)
+def emit(phase, **extra):
+    return subprocess.check_output(
+        [env["STELAE_OMO_PYTHON"], "-E", env["STELAE_OMO_SCRIPT"],
+         "event", env["STELAE_OMO_TARGET"], env["STELAE_OMO_REQUEST"]],
+        input=json.dumps(dict(event, phase=phase, **extra)).encode(),
+    )
+assert json.loads(emit("bind"))["emitted"]
+print("ready", flush=True)
+if {outcome!r} == "cancel":
+    signal.pause()
+else:
+    input()
+if {outcome!r} == "settled":
+    assert json.loads(emit("settled", text="hook result"))["emitted"]
+    assert not json.loads(emit("settled", text="duplicate"))["emitted"]
+""")
+    if outcome == "unavailable":
+        worker.write_text(f"#!{tmp_path / 'missing-interpreter'}\n")
+    worker.chmod(0o700)
+    env = {k: v for k, v in os.environ.items() if k not in {"STELAE_OMO_JOB_HOME", "STELAE_OMO_JOB_STATE_HOME"}}
+    command = fake.commands[0][1]
+    master, slave = pty.openpty()
+    try:
+        with subprocess.Popen(command[1:], env=env, stdin=slave, stdout=slave, stderr=slave,
+                              start_new_session=True) as process:
+            try:
+                if outcome == "unavailable":
+                    assert process.wait(timeout=10) == 1
+                else:
+                    assert select.select([master], [], [], 10)[0]
+                    assert os.read(master, 4096) == b"ready\r\n"
+                    assert mailbox.result(job)["status"] == "running"
+                    with pytest.raises(mailbox.Refusal, match="workspace_busy"):
+                        mailbox.claim(queued, queued_fingerprint)
+                    if outcome == "cancel":
+                        process.send_signal(signal.SIGTERM)
+                    else:
+                        os.write(master, b"\n")
+                    assert process.wait(timeout=10) == (143 if outcome == "cancel" else 0)
+            finally:
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGKILL)
+    finally:
+        os.close(master)
+        os.close(slave)
+
+    snapshot = wait(mailbox.Wait(**job.model_dump(), timeout_seconds=0))
+    expected = {"settled": "complete", "unavailable": "running"}.get(outcome, "cleared")
+    assert snapshot["status"] == expected
+    assert snapshot["timed_out"] == (outcome == "unavailable")
+    assert snapshot.get("output") == ("hook result" if outcome == "settled" else None)
+    assert mailbox.result(queued)["status"] == "queued"
+    with mailbox.mailbox(target, read_only=True) as conn:
+        launch = herdr.read_launch(conn, job)
+        assert launch.state == ("started" if outcome == "unavailable" else expected)
+        assert launch.pane_id == "pane-0"
+        if outcome != "unavailable":
+            assert launch.payload is None and launch.session_id == "fixture"
+    if outcome != "unavailable":
+        mailbox.claim(queued, queued_fingerprint)
+        if expected == "cleared":
+            assert herdr.clear_stale(job)["status"] == "cleared"
+
+
 def test_terminal_mailbox_without_glyph_launch_cannot_notify(job, monkeypatch):
     submit(job)
     allowlist = config_home() / events.CALLBACK_HOST_FILE
@@ -521,7 +622,10 @@ def test_event_rejects_unbound_turn_and_settles_without_a_second_notification(jo
         with pytest.raises(mailbox.Refusal, match="native_identity_mismatch"):
             emit("settled", text="wrong result", **wrong)
     assert emit("progress", text="preliminary") == {"emitted": True}
-    assert emit("settled", text="result token=xoxb-not-for-slack") == {"emitted": True, "relay": "sent"}
+    assert emit("settled", text="result token=xoxb-not-for-slack",
+                progress_tail={"blocks": ["WAKE_ONLY"], "gap": False, "truncated": False}) == {
+        "emitted": True, "relay": "sent",
+    }
     assert emit("settled", text="ignore duplicate") == {"emitted": False}
     result = wait(mailbox.Wait(**job.model_dump(), timeout_seconds=0))
     assert result["output"] == "result [redacted]"
@@ -532,15 +636,28 @@ def test_event_rejects_unbound_turn_and_settles_without_a_second_notification(jo
 
 @pytest.mark.parametrize("exit_code,status", [(0, "complete"), (9, "failed")])
 @pytest.mark.parametrize("no_approve", [False, True])
-def test_headless_terminal_review_settles_by_exit(job, tmp_path, monkeypatch, exit_code, status, no_approve):
-    submit(job, no_approve=no_approve)
+@pytest.mark.parametrize("inherit_profile_mcp", [False, True])
+def test_headless_terminal_review_settles_by_exit(
+    job, tmp_path, monkeypatch, exit_code, status, no_approve, inherit_profile_mcp,
+):
+    submit(job, no_approve=no_approve, inherit_profile_mcp=inherit_profile_mcp)
+    profile = mailbox.workspace("oauth")
+    if inherit_profile_mcp:
+        (profile / "agent" / "mcp.json").write_text(
+            json.dumps({"mcpServers": {"reviewed": {"command": "/bin/true"}}})
+        )
     fake = tmp_path / "runner"
     fake.write_text(f"""#!{sys.executable}
 import json, os, sys
-if os.getcwd() != {job.workspace!r} or "OPENAI_API_KEY" in os.environ:
+if (os.getcwd() != {job.workspace!r} or "OPENAI_API_KEY" in os.environ
+        or os.environ.get("OMO_CODING_AGENT_DIR") != {str(profile / "agent")!r}):
     sys.exit(7)
 assert sys.stdin.read() == "Discuss the fixture result"
 assert ("--no-approve" in sys.argv) == {no_approve!r} and "--approve" not in sys.argv
+print(json.dumps({{"type":"message_end","message":{{"role":"assistant","stopReason":"toolUse",
+      "content":[{{"type":"text","text":"runner progress token=fake"}},
+                 {{"type":"thinking","text":"private thinking"}},
+                 {{"type":"toolCall","text":"raw tool"}}]}}}}))
 print(json.dumps({{"type":"message_end","message":{{"role":"assistant","stopReason":"stop",
       "content":[{{"type":"text","text":"runner fixture"}}]}}}}))
 sys.exit({exit_code})
@@ -558,6 +675,11 @@ sys.exit({exit_code})
     result = mailbox.result(job)
     assert result["status"] == status
     assert result.get("output") == ("runner fixture" if exit_code == 0 else None)
+    extended = mailbox.result(mailbox.ResultQuery(**job.model_dump(), include_progress=True))
+    if exit_code == 0:
+        assert extended["progress_tail"] == {"blocks": ["runner progress [redacted]"], "gap": False, "truncated": False}
+    else:
+        assert "progress_tail" not in extended
 
 
 @pytest.mark.skipif(shutil.which("bun") is None, reason="Bun is required to run the native hook fixture")
@@ -576,9 +698,9 @@ def test_hook_commits_original_input_through_tool_continuations_from_foreign_cwd
     hook = tmp_path / "simulate.ts"
     hook.write_text(f"""import extension from {json.dumps(str(operator.HOOK))};
 const handlers = new Map();
-extension({{ on: (name, run) => handlers.set(name, run) }});
-const ctx = {{ sessionManager: {{ getSessionId: () => "real-session" }} }};
-const fire = (name, event) => handlers.get(name)(event, ctx);
+extension({{ on: (name, run) => handlers.set(name, [...(handlers.get(name) ?? []), run]) }});
+const ctx = {{ isIdle: () => false, sessionManager: {{ getSessionId: () => "real-session", getBranch: () => [] }} }};
+const fire = (name, event) => {{ for (const run of handlers.get(name) ?? []) run(event, ctx); }};
 const assistant = (text, stopReason="stop") => ({{role:"assistant",stopReason,content:[{{type:"text",text}}]}});
 fire("session_start", {{reason:"startup"}});
 fire("input", {{text:{json.dumps(output.argv[-1])},inputId:"first"}});
@@ -593,8 +715,272 @@ if (toolTurn === "toolUse") {{
 fire("turn_start", {{turnIndex:2}});
 fire("turn_end", {{turnIndex:2,message:assistant("unrelated later turn")}});
 fire("agent_settled", {{}});
+fire("session_shutdown", {{}});
 """)
     checked = subprocess.run([shutil.which("bun"), str(hook)], cwd=tmp_path, env=output.env,
                              capture_output=True, text=True, timeout=15, check=False)
     assert checked.returncode == 0, checked.stderr
     assert mailbox.result(job)["output"] == "approved result"
+    tail = mailbox.result(mailbox.ResultQuery(**job.model_dump(), include_progress=True))["progress_tail"]
+    assert tail == {"blocks": ["preliminary"] if tool_turn == "toolUse" else [], "gap": False, "truncated": False}
+
+
+@pytest.mark.parametrize("scenario", ["normal", "normal-busy", "queue", "queue-busy", "steer", "progress"])
+def test_installed_runtime_delivers_followup_after_original_reply(job, monkeypatch, scenario):
+    from stelae_lib.omo_jobs import followup, followup_ledger as ledger
+
+    mode = "normal" if scenario == "progress" else scenario.removesuffix("-busy")
+    busy = scenario in {"queue-busy", "steer"}
+
+    binary = os.environ.get("STELAE_TEST_OMO_BIN")
+    if not binary:
+        pytest.skip("set STELAE_TEST_OMO_BIN to verify an installed OmO against the offline provider fixture")
+    mcp = nullcontext()
+    if scenario == "progress":
+        proxy_binary = os.environ.get("STELAE_TEST_PROXY_BIN")
+        if not proxy_binary:
+            pytest.skip("set STELAE_TEST_PROXY_BIN for the disposable /mcp proof")
+        from omo_proxy_fixture import proxy
+
+        mcp = proxy(proxy_binary, config_home())
+    approved, fingerprint = submit(job)
+    fake = HerdrFixture(count=1)
+    with monkeypatch.context() as patch:
+        patch.setattr(herdr, "linux_binary", lambda name: f"/fixture/{name}")
+        patch.setattr(herdr.subprocess, "run", fake.run)
+        operator.launch_approved(args(job, "approve", herdr_session="route-1"), job, approved, fingerprint)
+        output = capture_exec(patch, Path(job.workspace))
+        in_pane(patch)
+        with pytest.raises(ExecCalled):
+            operator.run(args(job, "run"))
+    prompt = output.argv[-1]
+    provider = Path(__file__).with_name("omo_followup_fixture_provider.ts").resolve()
+    argv = [binary, "--offline", "--no-session", "--no-extensions", "--no-approve", "--mode", "rpc",
+            "--provider", "stelae-fixture", "--model", "offline-model", "--api-key", "fixture",
+            "-e", str(provider), "-e", str(operator.HOOK)]
+    target = mailbox.workspace(job.workspace)
+    release = target / "fixture-release"
+    epoch = target / "fixture-release.epoch"
+    env = output.env | ({"STELAE_TEST_PROVIDER_GATE": str(release)} if busy else {})
+    if scenario == "normal-busy":
+        env["STELAE_TEST_PROVIDER_TOOL_GATE"] = str(release)
+    if scenario == "progress":
+        env["STELAE_TEST_PROVIDER_PROGRESS"] = "1"
+    rpc_log = target / "fixture-rpc.log"
+
+    def settled_events():
+        with rpc_log.open("rb") as stream:
+            return sum(line.strip() == b'{"type":"agent_settled"}' for line in stream)
+
+    def wait_for(read_value, expected):
+        deadline = time.monotonic() + 14
+        value = None
+        while time.monotonic() < deadline and process.poll() is None:
+            try:
+                value = read_value()
+            except sqlite3.OperationalError as error:
+                if str(error) != "database is locked":
+                    raise
+            if value == expected:
+                return
+            time.sleep(0.05)
+        stdout = rpc_log.read_bytes()[-4000:]
+        pytest.fail(f"did not observe {expected!r}; last value: {value!r}; RPC tail: {stdout!r}")
+
+    with (mcp as rpc, rpc_log.open("wb") as log,
+          subprocess.Popen(argv, cwd=job.workspace, env=env, stdin=subprocess.PIPE,
+                           stdout=log, stderr=log) as process):
+        try:
+            assert process.stdin is not None
+            process.stdin.write(json.dumps({"id": "fixture", "type": "prompt", "message": prompt}).encode() + b"\n")
+            process.stdin.flush()
+            if busy:
+                def registered():
+                    with mailbox.mailbox(target, read_only=True) as conn:
+                        return conn.execute("SELECT 1 FROM sqlite_master WHERE name='omo_followup_workers'").fetchone()
+
+                wait_for(registered, (1,))
+            elif not rpc:
+                wait_for(lambda: mailbox.result(job).get("output"), "original disposable reply")
+            if rpc:
+                wait_for(settled_events, 1)
+                first = read_mcp_progress(rpc, job, "FIRST_PROGRESS_ONLY", "original disposable reply")
+            if scenario == "normal-busy":
+                process.stdin.write(b'{"id":"busy","type":"prompt","message":"run the fixture tool"}\n')
+                process.stdin.flush()
+                wait_for(lambda: release.with_suffix(".busy").exists(), True)
+            monkeypatch.setattr(followup, "verify_pane", lambda _: None)
+            monkeypatch.setattr(followup, "load_dispatch_policy",
+                                lambda: SimpleNamespace(herdr_session="route-1", profile_workspace="oauth"))
+            def discovery_unavailable(_):
+                raise mailbox.Refusal("followup_session_unavailable")
+
+            monkeypatch.setattr(followup, "verify_native", discovery_unavailable)
+            follow = ledger.Followup(**job.model_dump(), message="fixture follow-up", mode=mode,
+                                     expected_turn=int(epoch.read_text()) if mode == "steer" else None)
+            if scenario == "queue":
+                stale = followup.send(follow.model_copy(update={"mode": "steer", "expected_turn": 12345}))
+                assert stale["status"] == "pending_control"
+
+                def read_conflict():
+                    with mailbox.mailbox(target, read_only=True) as conn:
+                        return ledger.receipt(conn, job, stale["send_id"])["status"]
+
+                wait_for(read_conflict, "turn_conflict")
+            submission = followup.send(follow)
+            send_id = submission["send_id"]
+            assert submission["status"] == ("pending_boundary" if mode == "normal" else "pending_control")
+
+            def read_followup():
+                with mailbox.mailbox(target, read_only=True) as conn:
+                    return ledger.receipt(conn, job, send_id).get("output")
+
+            if busy:
+                def read_admission():
+                    with mailbox.mailbox(target, read_only=True) as conn:
+                        return ledger.receipt(conn, job, send_id)["status"]
+
+                wait_for(read_admission, "admitted" if mode == "steer" else "queued")
+                release.touch()
+            elif scenario == "normal-busy":
+                release.touch()
+            if rpc:
+                wait_for(settled_events, 2)
+                second = read_mcp_progress(rpc, job, "SECOND_PROGRESS_ONLY", "follow-up disposable reply", send_id)
+                assert read_mcp_progress(rpc, job, "FIRST_PROGRESS_ONLY", "original disposable reply") == first
+                verify_progress_envelopes(rpc, job, target, send_id, first, second, monkeypatch)
+            else:
+                wait_for(read_followup, "follow-up disposable reply")
+                wait_for(lambda: mailbox.result(job).get("output"), "original disposable reply")
+        finally:
+            process.terminate()
+            try:
+                process.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate(timeout=5)
+
+
+def read_mcp_progress(rpc, job, marker, reply, send_id=None):
+    name = "omo_get_followup_result" if send_id else "omo_get_result"
+    ticket = job.model_dump() | ({"send_id": send_id} if send_id else {})
+    tools = {tool["name"]: tool for tool in rpc("tools/list")["tools"]}
+    assert tools[name]["inputSchema"]["properties"]["include_progress"]["default"] is False
+    assert "omo_send_followup" in tools
+    result = rpc("tools/call", {"name": name, "arguments": ticket})["structuredContent"]
+    assert result["output"] == reply and "progress_tail" not in result
+    extended = rpc("tools/call", {
+        "name": name, "arguments": ticket | {"include_progress": True},
+    })["structuredContent"]
+    assert extended == result | {"progress_tail": {"blocks": [marker], "gap": False, "truncated": False}}
+    return extended
+
+
+def verify_progress_envelopes(rpc, job, target, send_id, first, second, monkeypatch):
+    from stelae_lib.omo_jobs import event_ledger, followup_notice
+
+    advertised, = rpc("events/list")["events"]
+    assert "progress_tail" in advertised["payloadSchema"]["properties"]
+    stamp = time.time()
+    scope, host = events._scope(target), "isolated.invalid"
+    secret = "whsec_" + base64.b64encode(b"x" * 32).decode()
+    with event_ledger.store(create=True) as conn:
+        conn.execute("INSERT INTO subscriptions VALUES(?,?,?,?,NULL,NULL,?,?,?)",
+                     (scope, "fixture", f"https://{host}/events", secret, stamp - 30, stamp + 60, stamp + 60))
+    monkeypatch.setattr(webhook, "allowed_host", lambda: host)
+    monkeypatch.setattr(notification, "enabled", lambda: True)
+    envelopes = []
+
+    def post(_callback, message, _keys, *, before_send):
+        assert before_send()
+        envelope = json.loads(message.body)
+        envelopes.append(envelope)
+        ack = rpc("tools/call", {"name": "omo_ack_completion", "arguments": job.model_dump() | {
+            "event_id": envelope["eventId"],
+        }})
+        assert ack["structuredContent"] == {"acknowledged": True}
+        return 204
+
+    monkeypatch.setattr(webhook, "deliver", post)
+    assert notification.deliver(args(job, "deliver", workspace=str(target)))["relay"] == "event_acknowledged"
+    with mailbox.mailbox(target, read_only=True) as conn:
+        notice, = conn.execute("SELECT notice_id FROM omo_followup_notices").fetchone()
+    assert followup_notice.deliver(job.model_copy(update={"workspace": str(target)}), notice)["relay"] == "event_acknowledged"
+    original, followup = envelopes
+    assert original["eventId"] != followup["eventId"]
+    assert "followup_id" not in original["data"]
+    assert followup["data"]["send_ids"] == [send_id]
+    for envelope, result in zip(envelopes, (first, second), strict=True):
+        assert envelope["data"]["reply"] == result["output"]
+        assert envelope["data"]["progress_tail"] == result["progress_tail"]
+
+
+@pytest.mark.parametrize("in_memory", [False, True])
+def test_installed_tui_native_discovery_contract(job, in_memory, monkeypatch):
+    from stelae_lib.omo_jobs import followup_route as route
+
+    binary = os.environ.get("STELAE_TEST_OMO_BIN")
+    if not binary:
+        pytest.skip("set STELAE_TEST_OMO_BIN to verify the installed OmO TUI thread API")
+    profile = mailbox.workspace("oauth")
+    provider = Path(__file__).with_name("omo_followup_fixture_provider.ts").resolve()
+    identity = profile / "fixture-session-id"
+    env = dict(operator._agent_env(profile), TERM="xterm-256color", STELAE_TEST_PROVIDER_ID=str(identity))
+    argv = [binary, "--offline", *(["--no-session"] if in_memory else []), "--no-extensions", "--no-approve",
+            "--provider", "stelae-fixture", "--model", "offline-model", "--api-key", "fixture",
+            "-e", str(provider), "--", "disposable TUI probe"]
+    master, slave = pty.openpty()
+    termios.tcsetwinsize(slave, (32, 120))
+    stop = threading.Event()
+    replied = threading.Event()
+    terminal = bytearray()
+
+    def drain_terminal():
+        while not stop.is_set():
+            if not select.select([master], [], [], 0.1)[0]:
+                continue
+            chunk = os.read(master, 65536)
+            terminal.extend(chunk)
+            del terminal[:-3000]
+            if b"original disposable reply" in terminal:
+                replied.set()
+            if b"\x1b[6n" in chunk:
+                os.write(master, b"\x1b[1;1R")
+
+    try:
+        with subprocess.Popen(argv, cwd=job.workspace, env=env, stdin=slave, stdout=slave,
+                              stderr=slave, start_new_session=True,
+                              preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0)) as process:
+            reader = threading.Thread(target=drain_terminal, daemon=True)
+            reader.start()
+            try:
+                assert replied.wait(timeout=15), f"disposable TUI did not finish: {terminal!r}"
+                assert process.poll() is None
+                session_id = identity.read_text()
+                launch = herdr.Launch(
+                    state="complete", token="fixture", context="context", session_name="fixture",
+                    workspace_id="workspace", tab_id="tab", pane_id="pane", profile=str(profile),
+                    slack_file=None, slack_channel=None, payload=None, session_id=session_id,
+                    input_id="original-input", initial_turn=0, no_tools=False,
+                )
+                monkeypatch.setattr(route, "verify_pane", lambda _: None)
+                monkeypatch.setattr(herdr, "linux_binary", lambda _: binary)
+                try:
+                    address, _turn = route.verify_native(route.Target(profile, job.workspace, profile, launch))
+                except mailbox.Refusal as error:
+                    assert error.code == "followup_session_unavailable"
+                else:
+                    assert address == f"here/{session_id}"
+            finally:
+                stop.set()
+                reader.join(timeout=1)
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=5)
+    finally:
+        os.close(master)
+        os.close(slave)

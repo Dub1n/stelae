@@ -7,7 +7,7 @@ import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import herdr, slack
+from . import herdr, progress, slack
 from .mailbox import Refusal, Ticket, claim_in, mailbox, settle_in
 
 
@@ -39,13 +39,14 @@ class HeadlessLaunch:
                           recipient.channel if recipient else None))
         return cls(delivery.target, delivery.ticket, token)
 
-    def finish(self, output: bytes | None) -> None:
+    def finish(self, output: bytes | None, progress_tail: progress.Tail | None = None) -> None:
         with mailbox(self.target) as conn:
             row = conn.execute("SELECT token, finished_at FROM omo_headless_launches WHERE request_id=?",
                                (self.ticket.request_id,)).fetchone()
             if (row is None or row[1] is not None or not secrets.compare_digest(row[0], self.token)
                     or not settle_in(conn, self.ticket, output)):
                 raise Refusal("glyph_launch_mismatch")
+            progress.save(conn, self.ticket.request_id, progress.ORIGINAL, progress_tail)
             conn.execute("""UPDATE omo_headless_launches SET finished_at=(
                 SELECT finished_at FROM jobs WHERE request_id=?) WHERE request_id=?""",
                          (self.ticket.request_id, self.ticket.request_id))

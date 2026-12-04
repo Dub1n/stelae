@@ -3,9 +3,17 @@ import { Buffer } from "node:buffer";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
+import { registerFollowup } from "./followup_hook.ts";
+import { ProgressTail } from "./progress.ts";
 
-type Context = { readonly sessionManager: { getSessionId(): string } };
-type Event = {
+export type Context = {
+  readonly sessionManager: { getSessionId(): string; getBranch(): readonly unknown[] };
+  cwd?: string;
+  agentDir?: string;
+  isIdle(): boolean;
+  engineTurnsHeld?(): boolean;
+};
+export type Event = {
   readonly reason?: string;
   readonly preview?: boolean;
   readonly trigger?: string;
@@ -15,6 +23,7 @@ type Event = {
   readonly disposition?: string;
   readonly fallbackExhausted?: unknown;
   readonly turnIndex?: number;
+  readonly outcome?: string;
   readonly assistantMessageEvent?: { readonly type: string; readonly content?: string };
   readonly message?: {
     readonly role?: string;
@@ -22,12 +31,22 @@ type Event = {
     readonly content?: readonly { readonly type: string; readonly text?: string }[];
   };
 };
-type API = { on(name: string, handler: (event: Event, ctx: Context) => void): void };
+export type Draft = { type: "custom_message"; customType: string; content: string; display: boolean;
+  details: { stelae_send_id: string } };
+export type API = {
+  on(name: string, handler: (event: Event, ctx: Context) => void | { entries: Draft[]; continue: true }): void;
+  sendMessage(message: Omit<Draft, "type">, options: { triggerTurn: true }): void;
+  session?: {
+    admissionGate(): { turn_epoch?: number; can_admit?: boolean };
+    admitExternalMessage(input: { delivery_id: string; text: string; deliverAs: "steer" | "followUp";
+      expected_turn_id?: number }): { kind: string };
+  };
+};
 type Phase = "bind" | "progress" | "rejected" | "settled";
 
 class JobEventError extends Error {}
 
-function bounded(text: string): { readonly text: string; readonly clipped: boolean } {
+export function bounded(text: string): { readonly text: string; readonly clipped: boolean } {
   const bytes = Buffer.from(text);
   return { text: new StringDecoder("utf8").write(bytes.subarray(0, 8192)), clipped: bytes.length > 8192 };
 }
@@ -52,12 +71,16 @@ export default function stelaeSettled(pi: API): void {
   let activeTurn: number | undefined;
   let nextToolTurn: number | undefined;
   let inputId: string | undefined;
+  const progress = new ProgressTail();
+  let terminalProgress: ProgressTail | undefined;
+  let progressAttributable = true;
   let outcome = { text: "", clipped: false, failed: true };
   const activeSession = (ctx: Context) => !finished && !disabled && session !== undefined &&
     ctx.sessionManager.getSessionId() === session;
   const emit = (phase: Phase, text = "", failed = false, clipped = false) => {
     const event = { phase, token, pane_id: pane, session_id: session, input_id: inputId,
-      initial_turn: initialTurn, text, failed, clipped };
+      initial_turn: initialTurn, text, failed, clipped,
+      progress_tail: phase === "settled" ? terminalProgress ?? progress : undefined };
     const result = spawnSync(python, ["-E", script, "event", target, request], {
       env: process.env, input: JSON.stringify(event), timeout: 8000, stdio: ["pipe", "ignore", "ignore"],
     });
@@ -122,12 +145,13 @@ export default function stelaeSettled(pi: API): void {
       emit("progress", bounded(update.content).text);
     }
   });
-  pi.on("turn_end", (event, ctx) => {
+  const onTurnEnd = (event: Event, ctx: Context) => {
     if (!activeSession(ctx) || activeTurn === undefined ||
         event.turnIndex !== activeTurn || event.message?.role !== "assistant") return;
     const turn = activeTurn;
     activeTurn = undefined;
     if (event.message.stopReason === "toolUse") {
+      if (progressAttributable) progress.append(event.message.content ?? []);
       nextToolTurn = turn + 1;
       return;
     }
@@ -135,10 +159,25 @@ export default function stelaeSettled(pi: API): void {
       .filter((item) => item.type === "text").map((item) => item.text ?? "").join("\n"));
     outcome = { ...content, failed: !["stop", "length"].includes(event.message.stopReason ?? "") ||
       !content.text.trim() };
-  });
+    terminalProgress = progress;
+  };
   pi.on("agent_settled", (event, ctx) => {
     if (!activeSession(ctx) || initialTurn === undefined) return;
     finished = true;
     emit("settled", outcome.text, outcome.failed || Boolean(event.fallbackExhausted), outcome.clipped);
   });
+  registerFollowup(pi, {
+    python, script, target, request, token, pane,
+    active: (ctx) => !disabled && initialTurn !== undefined && ctx.sessionManager.getSessionId() === session,
+    originalFinished: () => finished,
+    followupObserved: () => {
+      if (!finished && !terminalProgress) {
+        progressAttributable = false;
+        progress.gap = true;
+      }
+    },
+    bounded,
+  });
+  // Observe delivery boundaries before attributing assistant blocks to the original input.
+  pi.on("turn_end", onTurnEnd);
 }

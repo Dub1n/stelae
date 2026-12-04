@@ -1,0 +1,225 @@
+// Runs only inside the exact approved job; normal delivery uses a boundary draft, never native auto.
+import { spawnSync } from "node:child_process";
+import { watchFile, unwatchFile } from "node:fs";
+import { join } from "node:path";
+import type { API, Context, Draft } from "./settled.ts";
+import { ProgressTail } from "./progress.ts";
+
+const kind = "stelae-followup";
+type Input = { send_id: string; message: string; mode?: string; expected_turn?: number };
+type WorkerCall = (ctx: Context, action: string, data?: Record<string, unknown>) => {
+  pending?: Partial<Input> | null; applied?: boolean; settled?: boolean;
+} | undefined;
+type NativeObservation = { turn_id: number; text: string; failed: boolean; clipped: boolean; progress_tail: ProgressTail };
+type Setup = {
+  python: string; script: string; target: string; request: string; token: string; pane: string;
+  active(ctx: Context): boolean;
+  originalFinished(): boolean;
+  followupObserved?(): void;
+  bounded(text: string): { text: string; clipped: boolean };
+};
+
+function hasInput(ctx: Context, id: string): boolean {
+  return ctx.sessionManager.getBranch().some((entry) => {
+    if (!entry || typeof entry !== "object") return false;
+    const value = entry as Partial<Draft>;
+    return value.type === "custom_message" && value.customType === kind && value.details?.stelae_send_id === id;
+  });
+}
+
+function draft(input: Input): Draft {
+  return { type: "custom_message", customType: kind, content: input.message, display: true,
+    details: { stelae_send_id: input.send_id } };
+}
+
+function nativeIds(ctx: Context): string[] {
+  return ctx.sessionManager.getBranch().flatMap((entry) => {
+    if (typeof entry !== "object" || entry === null) return [];
+    const value = entry as { type?: string; customType?: string; details?: { delivery_id?: unknown } };
+    const id = value.details?.delivery_id;
+    return value.type === "custom_message" && value.customType === "session_control_delivery" &&
+      typeof id === "string" ? [id] : [];
+  });
+}
+
+export function registerFollowup(pi: API, setup: Setup, workerCall?: WorkerCall): void {
+  const { python, script, target, request, token, pane } = setup;
+  const database = join(target, "mailbox.sqlite");
+  let waiting: Input | undefined;
+  let running: { id: number; latest: number } | undefined;
+  let context: Context | undefined;
+  let watching = false;
+  // The engine's turnIndex resets on every agent_start; this counter belongs to the launch.
+  let turnSequence: number | undefined;
+  let activeTurn: number | undefined;
+  const seenNative = new Set<string>();
+  const pendingNative = new Map<string, NativeObservation>();
+  let nativeTurn: { id: number; deliveries: string[] } | undefined;
+  let progress = new ProgressTail();
+  let idleWake: ReturnType<typeof setTimeout> | undefined;
+  const call: WorkerCall = workerCall ?? ((ctx, action, data = {}) => {
+    const response = spawnSync(python, ["-E", script, "followup-worker", target, request], {
+      env: process.env, input: JSON.stringify({ action, token, pane_id: pane,
+        session_id: ctx.sessionManager.getSessionId(), ...data }),
+      encoding: "utf8", timeout: 3000, maxBuffer: 16_384, stdio: ["pipe", "pipe", "ignore"],
+    });
+    if (response.error || response.status !== 0) return undefined;
+    try { return JSON.parse(response.stdout); } catch { return undefined; }
+  });
+  const claim = (ctx: Context): Input | undefined => {
+    if (waiting || running || !setup.active(ctx) || ctx.engineTurnsHeld?.()) return undefined;
+    const pending = call(ctx, "claim_boundary")?.pending;
+    if (typeof pending?.send_id === "string" && typeof pending.message === "string") {
+      return { send_id: pending.send_id, message: pending.message };
+    }
+    return undefined;
+  };
+  const collectNative = (ctx: Context, id: number) => {
+    let added = false;
+    for (const delivery of nativeIds(ctx)) {
+      if (seenNative.has(delivery)) continue;
+      seenNative.add(delivery);
+      nativeTurn ??= { id, deliveries: [] };
+      nativeTurn.deliveries.push(delivery);
+      added = true;
+    }
+    if (added) setup.followupObserved?.();
+    return added;
+  };
+  const flushNative = (ctx: Context) => {
+    if (!setup.active(ctx)) return;
+    for (const [delivery_id, result] of pendingNative) {
+      if (call(ctx, "native_settled", { delivery_id, ...result })?.settled === true) {
+        pendingNative.delete(delivery_id);
+      }
+    }
+  };
+  const drainControl = (ctx: Context) => {
+    const engine = pi.session;
+    if (!setup.active(ctx) || !engine || typeof engine.admitExternalMessage !== "function" ||
+        typeof engine.admissionGate !== "function") return;
+    const input = call(ctx, "claim_control")?.pending;
+    if (typeof input?.send_id !== "string" || typeof input.message !== "string") return;
+    let status = "not_confirmed";
+    try {
+      const steer = input.mode === "steer";
+      const gate = engine.admissionGate();
+      if (steer && input.expected_turn !== gate.turn_epoch) status = "turn_conflict";
+      else if (steer && (ctx.isIdle() || ctx.engineTurnsHeld?.())) status = "not_steerable";
+      else if (gate.can_admit === false) status = "held_draft";
+      else if (steer || input.mode === "queue") {
+        const outcome = engine.admitExternalMessage({
+          delivery_id: input.send_id, text: input.message, deliverAs: steer ? "steer" : "followUp",
+          ...(steer ? { expected_turn_id: input.expected_turn } : {}),
+        }).kind;
+        if (["started", "steered", "already_admitted"].includes(outcome)) status = "admitted";
+        else if (["queued", "held_draft", "turn_conflict"].includes(outcome)) status = outcome;
+      }
+    } catch { /* A private receipt may report uncertainty, never application. */ }
+    call(ctx, "control_outcome", { send_id: input.send_id, status });
+  };
+  const wake = () => {
+    const ctx = context;
+    if (!ctx) return;
+    // Native send receipts can arrive after a very fast reply. Keep observations in
+    // memory and retry on mailbox changes instead of matching by text or time.
+    flushNative(ctx);
+    drainControl(ctx);
+    if (!setup.originalFinished() || !ctx.isIdle()) return;
+    const input = claim(ctx);
+    if (input) {
+      waiting = input;
+      const { type: _type, ...message } = draft(input);
+      pi.sendMessage(message, { triggerTurn: true });
+    }
+  };
+  const scheduleWake = () => {
+    if (idleWake) clearTimeout(idleWake);
+    idleWake = setTimeout(wake, 50);
+    idleWake.unref();
+  };
+  pi.on("session_start", (_event, ctx) => { context = ctx; });
+  pi.on("session_shutdown", () => {
+    if (context) call(context, "shutdown");
+    context = undefined;
+    if (idleWake) clearTimeout(idleWake);
+    if (watching) unwatchFile(database, wake);
+  });
+  pi.on("turn_start", (event, ctx) => {
+    const id = event.turnIndex;
+    if (!setup.active(ctx) || id === undefined || !Number.isSafeInteger(id) || id < 0) return;
+    activeTurn = id;
+    turnSequence = turnSequence === undefined ? id : turnSequence + 1;
+    context = ctx;
+    if (!watching) {
+      if (ctx.cwd && ctx.agentDir) call(ctx, "ready", { worker_pid: process.pid, cwd: ctx.cwd, agent_dir: ctx.agentDir });
+      for (const id of nativeIds(ctx)) seenNative.add(id);
+      watchFile(database, { interval: 500, persistent: false }, wake);
+      watching = true;
+    }
+    if (waiting && hasInput(ctx, waiting.send_id)) {
+      if (call(ctx, "applied", { send_id: waiting.send_id, turn_id: turnSequence })?.applied === true) {
+        running = { id: turnSequence, latest: id };
+        progress = new ProgressTail();
+        setup.followupObserved?.();
+      }
+      waiting = undefined;
+    } else if (running) {
+      running.latest = id;
+    }
+    if (collectNative(ctx, running?.id ?? turnSequence)) {
+      const gap = progress.gap || progress.blocks.length > 0;
+      progress = new ProgressTail();
+      progress.gap = gap;
+    }
+  });
+  pi.on("turn_end", (event, ctx) => {
+    if (!setup.active(ctx) || activeTurn === undefined || activeTurn !== event.turnIndex ||
+        event.message?.role !== "assistant") return;
+    activeTurn = undefined;
+    const stop = event.message.stopReason;
+    if (turnSequence !== undefined && collectNative(ctx, running?.id ?? turnSequence)) {
+      // A delivery first observed after generation began cannot own that generation's text.
+      progress = new ProgressTail();
+      progress.gap = true;
+    } else if (stop === "toolUse" && (running || nativeTurn)) {
+      progress.append(event.message.content ?? []);
+    }
+    if (stop !== "toolUse" && (running || nativeTurn)) {
+      const runningId = running?.id;
+      const result = setup.bounded((event.message.content ?? [])
+        .filter((part) => part.type === "text").map((part) => part.text ?? "").join("\n"));
+      const failed = !["stop", "length"].includes(stop ?? "");
+      if (running && running.latest === event.turnIndex) {
+        call(ctx, "settled", { turn_id: running.id, ...result, failed, progress_tail: progress });
+        running = undefined;
+      }
+      if (nativeTurn) {
+        const nativeProgress = nativeTurn.id === runningId || runningId === undefined
+          ? progress : Object.assign(new ProgressTail(), { gap: true });
+        for (const id of nativeTurn.deliveries) {
+          if (pendingNative.size >= 16) pendingNative.delete(pendingNative.keys().next().value!);
+          pendingNative.set(id, { turn_id: nativeTurn.id, ...result, failed, progress_tail: nativeProgress });
+        }
+        nativeTurn = undefined;
+        flushNative(ctx);
+      }
+      progress = new ProgressTail();
+    }
+    // Do not insert after the original answer but before its settlement. The idle wake will
+    // start that send after the original result and outbox have been committed.
+    if (event.outcome !== "completed" || (stop !== "toolUse" && !setup.originalFinished())) return;
+    const input = claim(ctx);
+    if (input) {
+      waiting = input;
+      return { entries: [draft(input)], continue: true };
+    }
+  });
+  pi.on("agent_settled", (_event, ctx) => {
+    if (!setup.active(ctx)) return;
+    activeTurn = undefined;
+    progress = new ProgressTail();
+    context = ctx;
+    scheduleWake();
+  });
+}

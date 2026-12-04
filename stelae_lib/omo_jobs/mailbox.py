@@ -15,6 +15,7 @@ from typing import Annotated, Final, Literal, NotRequired, TypedDict
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
 from .directories import ALIAS_PATTERN, DirectoryScope, directory, directory_scope, is_alias, profile, scope, state_root
+from . import progress
 
 MAX_BYTES: Final = 4096
 RESULT_BYTES: Final = 8192  # Match the native settled hook's terminal capture budget.
@@ -44,6 +45,7 @@ class Brief(Ticket):
     brief: BriefText
     no_tools: bool = False
     no_approve: bool = False
+    auto_permission_preset: bool = False
     inherit_profile_mcp: bool = False
 
 
@@ -52,7 +54,11 @@ class Wait(Ticket):
     cursor: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{32}:[0-9]{1,10}$")] | None = None
 
 
-MODELS: Final = {"health": Empty, "send": Brief, "result": Ticket, "wait": Wait}
+class ResultQuery(Ticket):
+    include_progress: bool = False
+
+
+MODELS: Final = {"health": Empty, "send": Brief, "result": ResultQuery, "wait": Wait}
 
 
 class Refusal(Exception):
@@ -68,6 +74,7 @@ class Approval(DirectoryScope):
     brief: str
     no_tools: NotRequired[Literal[True]]
     no_approve: NotRequired[Literal[True]]
+    auto_permission_preset: NotRequired[Literal[True]]
     inherit_profile_mcp: NotRequired[Literal[True]]
 
 
@@ -79,6 +86,7 @@ class _StoredApproval(Empty):
     brief: BriefText
     no_tools: bool = False
     no_approve: bool = False
+    auto_permission_preset: bool = False
     inherit_profile_mcp: bool = False
 
     def payload(self) -> Approval:
@@ -87,6 +95,8 @@ class _StoredApproval(Empty):
             payload["no_tools"] = True
         if self.no_approve:
             payload["no_approve"] = True
+        if self.auto_permission_preset:
+            payload["auto_permission_preset"] = True
         if self.inherit_profile_mcp:
             payload["inherit_profile_mcp"] = True
         return payload
@@ -101,7 +111,7 @@ class Submission(TypedDict):
     duplicate: bool
 
 
-class Result(TypedDict):
+class Result(progress.WithProgress):
     status: str
     request_id: str
     output: NotRequired[str]
@@ -202,6 +212,8 @@ def submit(job: Brief) -> Submission:
         payload["no_tools"] = True
     if job.no_approve:
         payload["no_approve"] = True
+    if job.auto_permission_preset:
+        payload["auto_permission_preset"] = True
     if job.inherit_profile_mcp:
         payload["inherit_profile_mcp"] = True
     encoded = json.dumps(payload, sort_keys=True, ensure_ascii=True)
@@ -211,7 +223,8 @@ def submit(job: Brief) -> Submission:
         row = conn.execute("SELECT fingerprint, state FROM jobs WHERE request_id=?", (job.request_id,)).fetchone()
         if row:
             legacy_match = (selected is None and not job.no_tools and not job.no_approve
-                            and not job.inherit_profile_mcp and row[0] == _digest(job.brief)
+                            and not job.auto_permission_preset and not job.inherit_profile_mcp
+                            and row[0] == _digest(job.brief)
                             and not conn.execute("SELECT 1 FROM authorizations WHERE request_id=?",
                                                  (job.request_id,)).fetchone())
             if row[0] != fingerprint and not legacy_match:
@@ -244,7 +257,10 @@ def result_in(conn: sqlite3.Connection, ticket: Ticket) -> Result:
 
 def result(ticket: Ticket) -> Result:
     with mailbox(workspace(ticket.workspace), read_only=True) as conn:
-        return result_in(conn, ticket)
+        response = result_in(conn, ticket)
+        if isinstance(ticket, ResultQuery) and ticket.include_progress:
+            response.update(progress.load(conn, ticket.request_id))
+        return response
 
 
 def _has_authorizations(conn: sqlite3.Connection) -> bool:

@@ -11,7 +11,7 @@ from typing import Annotated, BinaryIO, Final, Literal, NotRequired, TypedDict, 
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
-from . import herdr, slack
+from . import herdr, progress, slack
 from .directories import is_alias, state_root
 from .launch_proof import record_workspace
 from .mailbox import RESULT_BYTES, Refusal, Ticket, mailbox, private_dir
@@ -32,6 +32,7 @@ class NativeEvent(BaseModel):
     text: Annotated[str, StringConstraints(max_length=8192)] = ""
     failed: bool = False
     clipped: bool = False
+    progress_tail: progress.Capture | None = None
 
 
 class EventResult(TypedDict):
@@ -79,6 +80,8 @@ def commit_event(ticket: Ticket, stdin: BinaryIO) -> EventResult:
 
 
 def _transition(conn: sqlite3.Connection, ticket: Ticket, target: Path, event: NativeEvent) -> Transition:
+    if event.progress_tail is not None and event.phase != "settled":
+        raise Refusal("invalid_native_event")
     row = herdr.read_launch(conn, ticket)
     if not (secrets.compare_digest(row.token, event.token) and event.pane_id == row.pane_id):
         raise Refusal("native_identity_mismatch")
@@ -110,6 +113,7 @@ def _transition(conn: sqlite3.Connection, ticket: Ticket, target: Path, event: N
         case unreachable:
             assert_never(unreachable)
     status = _settle(conn, ticket, event)
+    progress.save(conn, ticket.request_id, progress.ORIGINAL, event.progress_tail)
     record_workspace(conn, ticket, target, row.payload["cwd"])
     return Transition(True, status)
 

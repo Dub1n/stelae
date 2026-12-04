@@ -286,12 +286,26 @@ def clear_stale(ticket: Ticket) -> Result:
         except (Refusal, ValueError):
             raise Refusal("runtime_state_unknown") from None
         _confirm_pane_gone(launch)
-        conn.execute(
-            "UPDATE jobs SET state='cleared', finished_at=STRFTIME('%Y-%m-%d %H:%M:%f','now') WHERE request_id=?",
-            (ticket.request_id,),
-        )
-        conn.execute("UPDATE omo_launches SET state='cleared', payload=NULL WHERE request_id=?", (ticket.request_id,))
+        _clear_in(conn, ticket)
         return Result(status="cleared", request_id=ticket.request_id)
+
+
+def record_worker_exit(target: Path, ticket: Ticket, admitted: Launch) -> None:
+    """Called only by the launcher after reaping its own worker."""
+    with locked(target), mailbox(target) as conn:
+        current = read_launch(conn, ticket)
+        if (admitted.session_name is not None and current.state == "started"
+                and current.token == admitted.token and current.pane_id == admitted.pane_id
+                and result_in(conn, ticket)["status"] == "running"):
+            _clear_in(conn, ticket)
+
+
+def _clear_in(conn: sqlite3.Connection, ticket: Ticket) -> None:
+    conn.execute(
+        "UPDATE jobs SET state='cleared', finished_at=STRFTIME('%Y-%m-%d %H:%M:%f','now') WHERE request_id=?",
+        (ticket.request_id,),
+    )
+    conn.execute("UPDATE omo_launches SET state='cleared', payload=NULL WHERE request_id=?", (ticket.request_id,))
 
 
 @contextmanager

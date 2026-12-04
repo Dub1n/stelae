@@ -69,6 +69,13 @@ def tool(operation: str) -> dict[str, object]:
         from stelae_lib.omo_jobs import events
 
         return events.ack_tool(raw)
+    if operation in {"followup", "followup-result"}:
+        from stelae_lib.omo_jobs import followup
+        from stelae_lib.omo_jobs.followup_ledger import Followup
+
+        if operation == "followup":
+            return followup.send(Followup.model_validate_json(raw))
+        return dict(followup.result(followup.FollowupResult.model_validate_json(raw)))
     args = jobs.MODELS[operation].model_validate_json(raw)
     match args:
         case jobs.Brief():
@@ -103,13 +110,29 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--slack-channel", help="Channel ID for status-only completion notices")
     commands = parser.add_subparsers(dest="operation", required=True)
     custom = commands.add_parser("tool", help="Handle one native command tool request from stdin")
-    custom.add_argument("tool", choices=("health", "send", "result", "wait", "ack"))
+    custom.add_argument("tool", choices=("health", "send", "result", "wait", "ack", "followup", "followup-result"))
+    follow = commands.add_parser("followup", help="Send to an exact approved job's live OmO session")
+    follow.add_argument("workspace")
+    follow.add_argument("request_id")
+    follow.add_argument("message")
+    follow.add_argument("--mode", choices=("normal", "queue", "steer"), default="normal")
+    follow.add_argument("--expected-turn", type=int)
+    follow.add_argument("--retry-key")
+    follow_result = commands.add_parser("followup-result", help="Read a follow-up receipt by its send ID")
+    follow_result.add_argument("workspace")
+    follow_result.add_argument("request_id")
+    follow_result.add_argument("send_id")
+    follow_result.add_argument("--include-progress", action="store_true")
     commands.add_parser("events", help=argparse.SUPPRESS)
     stats = commands.add_parser("events-stats", help="Count webhook responses and explicit completion ACKs")
     stats.add_argument("workspace", nargs="?", help="Filter to one known workspace (default: all workspaces)")
     deliver = commands.add_parser("deliver", help=argparse.SUPPRESS)
     deliver.add_argument("workspace")
     deliver.add_argument("request_id")
+    follow_delivery = commands.add_parser("deliver-followup", help=argparse.SUPPRESS)
+    follow_delivery.add_argument("workspace")
+    follow_delivery.add_argument("request_id")
+    follow_delivery.add_argument("notice_id")
     login = commands.add_parser("login", help="Open a private profile for OmO OAuth sign-in")
     login.add_argument("workspace")
     for name, help_text in {
@@ -117,6 +140,7 @@ def parse_args() -> argparse.Namespace:
         "headless": "Review and run the approved brief without Herdr",
         "run": "Start a locally admitted Herdr job",
         "event": "Receive a correlated event from a running approved job",
+        "followup-worker": "Receive a private follow-up event from an approved job",
         "clear-stale": "Clear an exact job only after its Herdr pane is confirmed gone",
     }.items():
         command = commands.add_parser(name, help=help_text)
@@ -134,6 +158,18 @@ def main() -> int:
     try:
         if args.operation == "tool":
             response = tool(args.tool)
+        elif args.operation in {"followup", "followup-result"}:
+            from stelae_lib.omo_jobs import followup
+            from stelae_lib.omo_jobs.followup_ledger import Followup
+
+            common = {"workspace": args.workspace, "request_id": args.request_id}
+            if args.operation == "followup":
+                response = followup.send(Followup(**common, message=args.message, mode=args.mode,
+                                                  expected_turn=args.expected_turn, retry_key=args.retry_key))
+            else:
+                response = dict(followup.result(followup.FollowupResult(
+                    **common, send_id=args.send_id, include_progress=args.include_progress,
+                )))
         elif args.operation == "events":
             from stelae_lib.omo_jobs import events
 
@@ -148,10 +184,19 @@ def main() -> int:
             from stelae_lib.omo_jobs import notification
 
             response = notification.deliver(args)
+        elif args.operation == "deliver-followup":
+            from stelae_lib.omo_jobs import followup_notice
+
+            response = followup_notice.deliver(jobs.Ticket(workspace=args.workspace, request_id=args.request_id),
+                                               args.notice_id)
         elif args.operation == "clear-stale":
             from stelae_lib.omo_jobs.herdr import clear_stale
 
             response = clear_stale(jobs.Ticket(workspace=args.workspace, request_id=args.request_id))
+        elif args.operation == "followup-worker":
+            from stelae_lib.omo_jobs.followup_worker import handle
+
+            response = handle(jobs.Ticket(workspace=args.workspace, request_id=args.request_id), sys.stdin.buffer)
         else:
             from stelae_lib.omo_jobs.operator import run
 

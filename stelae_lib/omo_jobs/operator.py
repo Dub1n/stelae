@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import shlex
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -33,7 +34,6 @@ AGENT_FLAGS: Final = (
     "--offline", "--no-session", "--no-extensions", "--no-skills",
     "--no-prompt-templates", "--no-themes", "--no-context-files",
     "--provider", PROVIDER, "--model", MODEL, "--models", MODEL, "--no-model-fallback",
-    "--permission-preset", "auto",
 )
 _AUTH_BYTES: Final = 65_536
 
@@ -51,8 +51,10 @@ class HeadlessResult(TypedDict):
     error: NotRequired[str]
 
 
-def _agent_flags(*, no_tools: bool, no_approve: bool) -> list[str]:
+def _agent_flags(*, no_tools: bool, no_approve: bool, auto_permission_preset: bool = True) -> list[str]:
     flags = list(AGENT_FLAGS)
+    if auto_permission_preset:
+        flags.extend(("--permission-preset", "auto"))
     if no_tools:
         flags.append("--no-tools")
     if no_approve:
@@ -172,8 +174,44 @@ def _run_tui(args: argparse.Namespace, ticket: Ticket) -> NoReturn:
                STELAE_OMO_PYTHON=os.path.abspath(sys.executable), STELAE_OMO_SCRIPT=str(herdr.SCRIPT),
                STELAE_OMO_TARGET=str(target), STELAE_OMO_REQUEST=ticket.request_id, STELAE_OMO_TOKEN=launch.token,
                STELAE_OMO_PROMPT_HASH=hashlib.sha256(prompt.encode()).hexdigest())
-    flags = _agent_flags(no_tools=launch.no_tools, no_approve=bool(launch.payload.get("no_approve")))
-    os.execve(binary, [binary, *flags, "-e", str(HOOK), "--", prompt], env)
+    flags = _agent_flags(
+        no_tools=launch.no_tools,
+        no_approve=bool(launch.payload.get("no_approve")),
+        auto_permission_preset=launch.session_name is None or bool(launch.payload.get("auto_permission_preset")),
+    )
+    argv = [binary, *flags, "-e", str(HOOK), "--", prompt]
+    if launch.session_name is None:
+        os.execve(binary, argv, env)
+    status = _wait_for_worker(argv, env)
+    herdr.record_worker_exit(target, ticket, launch)
+    raise SystemExit(status if status >= 0 else 128 - status)
+
+
+def _wait_for_worker(argv: list[str], env: dict[str, str]) -> int:
+    """Keep the worker in the pane's foreground group and reap it on exit."""
+    process: subprocess.Popen[bytes] | None = None
+    pending: list[int] = []
+
+    def forward(signum: int, _frame: object) -> None:
+        if process is None:
+            pending.append(signum)
+        else:
+            process.send_signal(signum)
+
+    def foreground_interrupt(_signum: int, _frame: object) -> None:
+        # Terminal SIGINT already goes to the worker in the same group.
+        pass
+
+    handlers = {signal.SIGINT: foreground_interrupt, signal.SIGHUP: forward, signal.SIGTERM: forward}
+    previous = {sig: signal.signal(sig, handler) for sig, handler in handlers.items()}
+    try:
+        process = subprocess.Popen(argv, env=env)
+        for signum in pending:
+            process.send_signal(signum)
+        return process.wait()
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,9 +223,8 @@ class HeadlessJob:
     no_tools: bool
 
 
-def _collect_headless(binary: str, job: HeadlessJob) -> bytes:
+def _collect_headless(binary: str, job: HeadlessJob, runner: RunnerEvents) -> bytes:
     flags = _agent_flags(no_tools=job.no_tools, no_approve=bool(job.payload.get("no_approve")))
-    runner = RunnerEvents(lambda text: publish(job.ticket, "message", text, target=job.target))
     with herdr.approved_directory(job.payload) as cwd, tempfile.TemporaryFile() as stdin:
         stdin.write(job.payload["brief"].encode())
         stdin.seek(0)
@@ -215,16 +252,17 @@ def _headless(args: argparse.Namespace, ticket: Ticket) -> HeadlessResult:
     binary = herdr.linux_binary("omo")
     launch = HeadlessLaunch.claim(HeadlessApproval(target, ticket, fingerprint, payload["cwd"], recipient))
     output = None
+    runner = RunnerEvents(lambda text: publish(ticket, "message", text, target=target))
     error = "omo_empty_result"
     try:
-        captured = _collect_headless(binary, HeadlessJob(ticket, payload, target, subscription, no_tools))
+        captured = _collect_headless(binary, HeadlessJob(ticket, payload, target, subscription, no_tools), runner)
         if captured.strip():
             output = captured
     except Refusal as refusal:
         error = refusal.code
     except (OSError, sqlite3.Error, subprocess.TimeoutExpired):
         error = "local_operation_failed"
-    launch.finish(output)
+    launch.finish(output, runner.progress_tail if output is not None else None)
     status: slack.Terminal = "complete" if output is not None else "failed"
     from .notification import notify
 

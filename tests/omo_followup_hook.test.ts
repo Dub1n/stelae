@@ -1,0 +1,174 @@
+import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { registerFollowup } from "../stelae_lib/omo_jobs/followup_hook.ts";
+import { ProgressTail } from "../stelae_lib/omo_jobs/progress.ts";
+import type { API, Context, Draft, Event } from "../stelae_lib/omo_jobs/settled.ts";
+
+test("boundary claim waits for persisted marker and distinguishes reset turn indexes", () => {
+  const target = mkdtempSync(join(tmpdir(), "stelae-boundary-fixture-"));
+  const handlers = new Map<string, Parameters<API["on"]>[1]>();
+  const branch: unknown[] = [];
+  const ctx: Context = {
+    isIdle: () => false,
+    sessionManager: { getSessionId: () => "session", getBranch: () => branch },
+  };
+  const events: unknown[] = [];
+  const input = [
+    { send_id: "first", message: "identical" },
+    { send_id: "second", message: "identical" },
+  ];
+  let originalFinished = false;
+  registerFollowup({
+    on: (name, handler) => { handlers.set(name, handler); },
+    sendMessage: () => { throw new Error("busy session must not call idle input"); },
+  }, {
+    python: "/fixture/python", script: "/fixture/script", target, request: "request-id",
+    token: "fixture", pane: "fixture", active: () => true, originalFinished: () => originalFinished,
+    bounded: (text) => ({ text, clipped: false }),
+  }, (_ctx, action, data) => {
+    if (action === "claim_boundary") return { pending: input.shift() };
+    events.push([action, data]);
+    return { applied: true };
+  });
+  const emit = (name: string, event: Event = {}) => handlers.get(name)?.(event, ctx);
+  const end = (turnIndex: number, stopReason: string, text: string) => emit("turn_end", {
+    turnIndex, outcome: "completed",
+    message: { role: "assistant", stopReason, content: [{ type: "text", text }] },
+  });
+  const persist = (result: void | { entries: Draft[]; continue: true }) => {
+    expect(result?.continue).toBe(true);
+    branch.push(...(result?.entries ?? []));
+  };
+  try {
+    emit("turn_start", { turnIndex: 0 });
+    expect(end(0, "stop", "original reply")).toBeUndefined();
+    originalFinished = true;
+    emit("turn_start", { turnIndex: 0 });
+    persist(end(0, "toolUse", "unrelated before the first send applied"));
+    expect(events).toEqual([]);
+    emit("turn_start", { turnIndex: 1 });
+    persist(end(1, "stop", "first reply"));
+    emit("turn_start", { turnIndex: 0 });
+    expect(end(0, "stop", "second reply")).toBeUndefined();
+    expect(events).toEqual([
+      ["applied", { send_id: "first", turn_id: 2 }],
+      ["settled", { turn_id: 2, text: "first reply", clipped: false, failed: false,
+        progress_tail: { blocks: [], gap: false, truncated: false } }],
+      ["applied", { send_id: "second", turn_id: 3 }],
+      ["settled", { turn_id: 3, text: "second reply", clipped: false, failed: false,
+        progress_tail: { blocks: [], gap: false, truncated: false } }],
+    ]);
+  } finally {
+    emit("session_shutdown");
+    rmSync(target, { recursive: true });
+  }
+});
+
+test("the idle wake starts a send only after the original settles", async () => {
+  const target = mkdtempSync(join(tmpdir(), "stelae-idle-fixture-"));
+  const handlers = new Map<string, Parameters<API["on"]>[1]>();
+  const ctx: Context = {
+    isIdle: () => true,
+    sessionManager: { getSessionId: () => "session", getBranch: () => [] },
+  };
+  let finished = false;
+  let claims = 0;
+  let sent: Omit<Draft, "type"> | undefined;
+  registerFollowup({
+    on: (name, handler) => { handlers.set(name, handler); },
+    sendMessage: (message, options) => {
+      expect(options.triggerTurn).toBe(true);
+      sent = message;
+    },
+  }, {
+    python: "/fixture/python", script: "/fixture/script", target, request: "request-id",
+    token: "fixture", pane: "fixture", active: () => true, originalFinished: () => finished,
+    bounded: (text) => ({ text, clipped: false }),
+  }, () => {
+    claims += 1;
+    return { pending: { send_id: "idle-id", message: "after reply" } };
+  });
+  try {
+    handlers.get("session_start")?.({}, ctx);
+    handlers.get("agent_settled")?.({}, ctx);
+    await Bun.sleep(80);
+    expect(claims).toBe(0);
+    finished = true;
+    handlers.get("agent_settled")?.({}, ctx);
+    await Bun.sleep(80);
+    expect(claims).toBe(1);
+    expect(sent).toEqual({
+      customType: "stelae-followup", content: "after reply", display: true,
+      details: { stelae_send_id: "idle-id" },
+    });
+  } finally {
+    handlers.get("session_shutdown")?.({}, ctx);
+    rmSync(target, { recursive: true });
+  }
+});
+
+test("a fast native reply is reconciled after its receipt without using message text", async () => {
+  const target = mkdtempSync(join(tmpdir(), "stelae-native-fixture-"));
+  const handlers = new Map<string, Parameters<API["on"]>[1]>();
+  const branch: unknown[] = [];
+  const ctx: Context = {
+    isIdle: () => false,
+    sessionManager: { getSessionId: () => "session", getBranch: () => branch },
+  };
+  let receiptArrived = false;
+  const observations: unknown[] = [];
+  registerFollowup({
+    on: (name, handler) => { handlers.set(name, handler); },
+    sendMessage: () => { throw new Error("native receipt lookup must not send input"); },
+  }, {
+    python: "/fixture/python", script: "/fixture/script", target, request: "request-id",
+    token: "fixture", pane: "fixture", active: () => true, originalFinished: () => true,
+    bounded: (text) => ({ text, clipped: false }),
+  }, (_ctx, action, data) => {
+    if (action !== "native_settled") return undefined;
+    observations.push(data);
+    return { settled: receiptArrived };
+  });
+  const emit = (name: string, event: Event = {}) => handlers.get(name)?.(event, ctx);
+  try {
+    emit("turn_start", { turnIndex: 0 });
+    emit("turn_start", { turnIndex: 0 });
+    branch.push({ type: "custom_message", customType: "session_control_delivery",
+      details: { delivery_id: "native-id" } });
+    emit("turn_end", { turnIndex: 0, outcome: "completed",
+      message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "reply" }] } });
+    expect(observations).toHaveLength(1);
+    receiptArrived = true;
+    emit("agent_settled");
+    await Bun.sleep(80);
+    expect(observations).toEqual([
+      { delivery_id: "native-id", turn_id: 1, text: "reply", clipped: false, failed: false,
+        progress_tail: { blocks: [], gap: true, truncated: false } },
+      { delivery_id: "native-id", turn_id: 1, text: "reply", clipped: false, failed: false,
+        progress_tail: { blocks: [], gap: true, truncated: false } },
+    ]);
+    emit("agent_settled");
+    await Bun.sleep(80);
+    expect(observations).toHaveLength(2);
+  } finally {
+    emit("session_shutdown");
+    rmSync(target, { recursive: true });
+  }
+});
+
+test("progress is a bounded suffix of text blocks, not raw assistant content", () => {
+  const tail = new ProgressTail();
+  tail.append([
+    ...["oldest", "older", "recent", "newest"].map((text) => ({ type: "text", text })),
+    { type: "thinking", text: "PRIVATE_REASONING" },
+    { type: "toolCall", text: "RAW_TOOL" },
+  ]);
+  expect(tail.blocks).toEqual(["older", "recent", "newest"]);
+  expect(tail.gap).toBe(true);
+  expect(tail.truncated).toBe(false);
+  tail.append([{ type: "text", text: "a" + "😀".repeat(768) }]);
+  expect(tail.blocks).toEqual(["a" + "😀".repeat(767)]);
+  expect(tail.truncated).toBe(true);
+});

@@ -17,7 +17,10 @@ from mcp.client.stdio import stdio_client
 from stelae_lib.catalog.store import load_catalog_store
 
 ROOT = Path(__file__).resolve().parents[1]
-OMO_TOOLS = {"omo_health", "omo_send_brief", "omo_get_result", "omo_wait", "omo_ack_completion"}
+OMO_TOOLS = {
+    "omo_health", "omo_send_brief", "omo_get_result", "omo_wait", "omo_ack_completion",
+    "omo_send_followup", "omo_get_followup_result",
+}
 
 
 @asynccontextmanager
@@ -104,7 +107,14 @@ async def test_omo_bundle_install_enables_native_tools_without_editing_user_conf
         assert set(tools) == before | OMO_TOOLS
         trust_option = tools["omo_send_brief"].inputSchema["properties"]["no_approve"]
         assert trust_option["type"] == "boolean" and trust_option["default"] is False
+        preset_option = tools["omo_send_brief"].inputSchema["properties"]["auto_permission_preset"]
+        assert preset_option["type"] == "boolean" and preset_option["default"] is False
         assert tools["omo_wait"].inputSchema["properties"]["timeout_seconds"]["maximum"] == 90
+        assert tools["omo_send_followup"].inputSchema["properties"]["mode"]["default"] == "normal"
+        followup = await session.call_tool("omo_send_followup", ticket | {"message": "fixture"})
+        assert not followup.isError and followup.structuredContent == {"error": "followup_owner_dispatch_required"}
+        followup_result = await session.call_tool("omo_get_followup_result", ticket | {"send_id": "1" * 32})
+        assert not followup_result.isError and followup_result.structuredContent == {"error": "followup_not_found"}
         health = await session.call_tool("omo_health")
         assert not health.isError and health.structuredContent["approval"] == "coordinator"
         brief = {"brief": "Harmless advisory fixture.", **ticket}
@@ -117,6 +127,10 @@ async def test_omo_bundle_install_enables_native_tools_without_editing_user_conf
         conflict = await session.call_tool("omo_send_brief", brief | {"brief": "Changed advisory text."})
         assert conflict.structuredContent == {"error": "request_conflict"}
         conflict = await session.call_tool("omo_send_brief", brief | {"no_approve": True})
+        assert conflict.structuredContent == {"error": "request_conflict"}
+        retry = await session.call_tool("omo_send_brief", brief | {"auto_permission_preset": False})
+        assert retry.structuredContent == result.structuredContent | {"duplicate": True}
+        conflict = await session.call_tool("omo_send_brief", brief | {"auto_permission_preset": True})
         assert conflict.structuredContent == {"error": "request_conflict"}
         status = await session.call_tool("omo_wait", ticket | {"timeout_seconds": 0})
         assert status.structuredContent["status"] == "queued"

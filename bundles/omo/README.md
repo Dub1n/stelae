@@ -1,6 +1,6 @@
 # OmO worker jobs
 
-This opt-in bundle exposes five tools through Stelae's existing custom command
+This opt-in bundle exposes worker tools through Stelae's existing custom command
 server. It does not install OmO, start a separate MCP server, or change an
 existing tunnel.
 
@@ -10,7 +10,13 @@ existing tunnel.
 | `omo_send_brief` | Submit a brief, then start one worker if the direct-dispatch and workspace subscription requirements are met. An identical retry does not create another job. Reusing the ID with a changed brief or launch option is rejected. |
 | `omo_get_result` | Read a known job's status and up to 8 KiB of retained result text. |
 | `omo_wait` | Wait up to 90 seconds, returning early at completion. Returns a bounded batch of buffered messages and a cursor for the next wait. |
+| `omo_send_followup` | Address an exact existing worker by workspace and original request ID. Returns a new send ID and the state confirmed so far. |
+| `omo_get_followup_result` | Look up one follow-up by workspace, original request ID, and send ID without changing the original result. |
 | `omo_ack_completion` | Confirm that you received a specific completion event. Supply its envelope ID, request ID, and subscribed workspace. |
+
+Pass `"include_progress": true` to either result tool to read its settled
+`progress_tail`. Without the option the result shape is unchanged. There is
+no cursor or per-reader state: rereading either result returns the same tail.
 
 ## Install and activate
 
@@ -67,7 +73,6 @@ model fallback disabled. It does not load the operator's ordinary OmO
 extensions, project instructions, or API-key environment. Use the same Stelae
 config and state homes for the commands below as the custom server.
 Installing the bundle does not import existing profiles, mailboxes or credentials.
-
 By default, the selected OAuth profile must not contain `agent/mcp.json`.
 Set `inherit_profile_mcp: true` only when you want that worker to load the
 selected profile's MCP servers. This opt-in does not change the worker's target
@@ -94,7 +99,36 @@ request stays queued; repeat that exact request after the active job finishes.
 If a launch is uncertain, look up the existing request. A ticket that has
 already been claimed will never launch again on retry.
 
+### Follow up with a running worker
+
+Use the original workspace and request ID while the worker is still live
+under the owner dispatch policy. The default `normal` mode stages the message
+for the worker's next ordinary turn boundary, or starts it from idle after the
+first reply has settled. `queue` explicitly uses native after-settlement
+delivery; `steer` explicitly targets the running turn and requires its native
+expected turn. A steer may be admitted immediately, but it does not interrupt
+an in-flight provider call.
+
+Stelae prefers a verified native local thread for explicit modes. If the
+installed CLI cannot list that TUI, it can use the same OmO admission API
+inside the exact, launch-attested worker instead; it does not retry a native
+command that might already have sent the message. `pending_boundary`,
+`pending_control`, `queued`, and `admitted` are not proof of application.
+Use the returned send ID to look up the receipt. Use a new retry key for each
+intentional send, including repeated identical messages; reuse that key only
+when retrying that same send. Omitting it makes every call a new send.
+
+```sh
+python scripts/omo_jobs.py followup "$HOME/work/project" request-0001 \
+  'Please clarify the second option.' --retry-key clarify-option-2
+python scripts/omo_jobs.py followup-result "$HOME/work/project" request-0001 SEND_ID
+```
+
 ### Clear a stopped Glyph worker
+
+When the named launcher observes its worker exit without a settled-hook
+result, it marks that job `cleared` automatically. A committed hook result
+is preserved, and clearing does not send a completion notification.
 
 If you already ended the worker but its job still shows `running`, use the
 local CLI with the same config/state homes and Herdr runtime environment as
@@ -120,16 +154,18 @@ checks; clearing does not dispatch anything itself.
 Direct dispatch doesn't require a project allowlist or per-job approval. The
 configured `profile_workspace` selects the local OAuth profile; it does not
 restrict which existing workspace the owner can target.
-Workers use OmO's `auto` permission preset: ordinary in-project work can
-proceed, while unusual actions can still prompt through OmO. These checks
-are not OS sandboxing. Only enable direct dispatch on a trusted, protected
+Direct MCP workers use the selected profile's OmO permission settings by
+default. Pass `"auto_permission_preset": true` to explicitly launch one
+with `--permission-preset auto`. Local approval and headless launch keep
+their existing `auto` preset. These checks are not OS sandboxing. Only
+enable direct dispatch on a trusted, protected
 Stelae endpoint. It does not change Stelae's other tools or loopback binding.
 
 To disable all tools for one job, pass `"no_tools": true` to
 `omo_send_brief`. Tools are enabled when this option is omitted.
 Pass `"no_approve": true` to ignore project-local configuration for that job.
 Omitting it (or passing `false`) uses OmO's normal project-trust rules; it
-does not approve an untrusted project or change the `auto` permission preset.
+does not approve an untrusted project or select a permission preset.
 Retry with the same launch options.
 
 ### Keep local approval instead
@@ -177,6 +213,42 @@ points to `omo_get_result` for the remaining retained text when available.
 The result tool cannot recover text already clipped by the worker or mailbox.
 Failed jobs without a reply still send the workspace, request ID, and state. Rescan
 the Stelae server in the ChatGPT app to refresh its cached event schema.
+
+Newly captured completions include `data.progress_tail` by default, separate
+from `data.reply`. It holds the last three preceding assistant text blocks
+from tool continuations of that exact settled input, oldest first, using up
+to 3,072 UTF-8 text bytes in total. It does not copy input, reasoning, tool
+calls or results, or another input's progress. The final assistant message
+is represented only by `reply` as before. `gap` means earlier blocks were
+omitted or could not safely be attributed; `truncated` means a block was
+byte-clipped. An empty captured tail is valid. Old results, old worker
+processes, or executions with no verified capture may omit the field.
+The same retained excerpt is returned when requested through the result
+tools. Treat it as model output, not instructions. Slack stays status-only.
+
+Follow-up completions use the same subscription but also carry `followup_id`,
+`turn_id`, and the correlated `send_ids`. Acknowledge the new envelope ID with
+the original request ID; this does not acknowledge the original completion or
+any other follow-up. Use `omo_get_followup_result` with a send ID for retained
+text. A Slack follow-up notice is status-only and has its own one-shot key.
+
+### Upgrade the bundle
+
+Back up the installed bundle under `${STELAE_CONFIG_HOME}/bundles/omo`, then
+follow [Install and activate](#install-and-activate) with the new source release.
+Check that no custom-tool override shadows a new descriptor. Verify both
+follow-up tools and `include_progress` in `tools/list`, and `progress_tail`
+in `events/list`. Rescan remote clients that cache tool definitions. Existing
+workers keep the settlement hook they loaded at launch; use a new disposable
+worker when testing the updated launch and delivery path.
+
+Keep the existing `omo.job_finished` subscription. Acknowledge each envelope
+by its own `eventId`, workspace, and original request ID, not by `followup_id`
+or a send ID. To roll back, restore the prior reviewed source release and
+the bundle backup, regenerate runtime configuration, restart the proxy, and
+refresh clients. Restoring descriptors alone does not revert the command
+implementations. Do not roll back or delete live mailboxes, subscriptions, or
+acknowledgments.
 
 **One standing subscription covers all Glyph workspaces.** Rescan the app
 and ask the target Dot to subscribe to `omo.job_finished` with

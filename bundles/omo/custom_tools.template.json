@@ -22,9 +22,48 @@
           "brief": {"type": "string", "minLength": 1, "maxLength": 4096},
           "no_tools": {"type": "boolean", "default": false, "description": "Opt out of tools for this job."},
           "inherit_profile_mcp": {"type": "boolean", "default": false, "description": "Allow this worker to load MCP server configuration from the selected OAuth profile. Incompatible with no_tools."},
-          "no_approve": {"type": "boolean", "default": false, "description": "Ignore project-local configuration for this job. By default OmO applies its normal project-trust rules."}
+          "no_approve": {"type": "boolean", "default": false, "description": "Ignore project-local configuration for this job. By default OmO applies its normal project-trust rules."},
+          "auto_permission_preset": {"type": "boolean", "default": false, "description": "For direct MCP dispatch, explicitly launch OmO with the auto permission preset instead of leaving the configured profile's preset in effect."}
         },
         "required": ["workspace", "request_id", "brief"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "omo_send_followup",
+      "description": "Send to one exact live, owner-authorized OmO job by workspace and request ID. Normal means ordinary turn boundary; queue waits for settlement; steer requires the expected native turn. Use a unique retry key per logical send if retries are possible.",
+      "command": "{{PYTHON}}",
+      "args": ["-E", "{{STELAE_DIR}}/scripts/omo_jobs.py", "tool", "followup"],
+      "timeout": 50,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "workspace": {"type": "string", "minLength": 1, "maxLength": 4096},
+          "request_id": {"type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{7,63}$"},
+          "message": {"type": "string", "minLength": 1, "maxLength": 4096},
+          "mode": {"type": "string", "enum": ["normal", "queue", "steer"], "default": "normal"},
+          "expected_turn": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+          "retry_key": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"}
+        },
+        "required": ["workspace", "request_id", "message"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "omo_get_followup_result",
+      "description": "Read one follow-up send's receipt and bounded result by exact workspace, original request ID, and returned send ID. Does not change the original result or its acknowledgment.",
+      "command": "{{PYTHON}}",
+      "args": ["-E", "{{STELAE_DIR}}/scripts/omo_jobs.py", "tool", "followup-result"],
+      "timeout": 8,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "workspace": {"type": "string", "minLength": 1, "maxLength": 4096},
+          "request_id": {"type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{7,63}$"},
+          "send_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
+          "include_progress": {"type": "boolean", "default": false, "description": "Include the retained assistant progress before the final reply."}
+        },
+        "required": ["workspace", "request_id", "send_id"],
         "additionalProperties": false
       }
     },
@@ -38,7 +77,8 @@
         "type": "object",
         "properties": {
           "workspace": {"type": "string", "minLength": 1, "maxLength": 4096},
-          "request_id": {"type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{7,63}$"}
+          "request_id": {"type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{7,63}$"},
+          "include_progress": {"type": "boolean", "default": false, "description": "Include the retained assistant progress before the final reply."}
         },
         "required": ["workspace", "request_id"],
         "additionalProperties": false

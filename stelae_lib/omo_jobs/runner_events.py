@@ -7,6 +7,7 @@ from collections.abc import Callable
 from typing import Final
 
 from .mailbox import RESULT_BYTES
+from .progress import Tail, extend
 from .wait import visible
 
 LINE_BYTES: Final = 65_536
@@ -20,6 +21,8 @@ class RunnerEvents:
         self.line = bytearray()
         self.discarding = False
         self.output = b""
+        self.progress = Tail(blocks=[], gap=False, truncated=False)
+        self.progress_tail: Tail | None = None
 
     def feed(self, chunk: bytes) -> None:
         parts = chunk.split(b"\n")
@@ -29,6 +32,8 @@ class RunnerEvents:
                 if len(self.line) + len(part) + int(ended) > LINE_BYTES:
                     self.line.clear()
                     self.output = b""
+                    self.progress = Tail(blocks=[], gap=True, truncated=False)
+                    self.progress_tail = None
                     self.discarding = True
                 else:
                     self.line.extend(part)
@@ -59,13 +64,20 @@ class RunnerEvents:
         if event.get("type") != "message_end" or not isinstance(message, dict) or message.get("role") != "assistant":
             return
         self.output = b""
+        self.progress_tail = None
         if message.get("stopReason") not in ("stop", "length", "toolUse"):
             return
         content = message.get("content")
         if not isinstance(content, list):
             return
-        text = "\n".join(block["text"] for block in content if isinstance(block, dict)
-                         and block.get("type") == "text" and isinstance(block.get("text"), str))
+        blocks = [block["text"] for block in content if isinstance(block, dict)
+                  and block.get("type") == "text" and isinstance(block.get("text"), str)]
+        if message.get("stopReason") == "toolUse":
+            self.progress = extend(self.progress, blocks)
+        else:
+            self.progress_tail = self.progress
+            self.progress = Tail(blocks=[], gap=False, truncated=False)
+        text = "\n".join(blocks)
         text, clipped = visible(text, RESULT_BYTES)
         # Preserve the byte-based settle contract even if clipping split a codepoint.
         encoded = text.encode()
