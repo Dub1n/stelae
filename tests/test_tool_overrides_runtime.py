@@ -82,13 +82,17 @@ def test_manifest_and_tools_list_respect_overrides(tmp_path: Path) -> None:
     overrides_path = tmp_path / "overrides.json"
     overrides_path.write_text(json.dumps(overrides), encoding="utf-8")
 
+    defaults = json.loads(
+        (Path(__file__).resolve().parents[1] / "config" / "proxy.template.json").read_text(encoding="utf-8")
+    )["mcpProxy"]["options"]
     config = {
         "mcpProxy": {
             "baseURL": base_url,
             "addr": f"127.0.0.1:{port}",
             "name": "test-proxy",
             "version": "1.0.0",
-            "type": "streamable-http"
+            "type": "streamable-http",
+            "options": defaults,
         },
         "manifest": {
             "name": "test",
@@ -150,6 +154,13 @@ def test_manifest_and_tools_list_respect_overrides(tmp_path: Path) -> None:
         )
         assert rpc_response.get("id") == "1"
         assert "result" in rpc_response
+
+        # Discovery worked before startup settled. It must still work after
+        # the hung backend times out under the default Stelae startup policy.
+        stream = urllib.request.Request(f"{base_url}/mcp", headers={"Accept": "text/event-stream"})
+        with urllib.request.urlopen(stream, timeout=8.0) as response:
+            assert any(line == b"event: ready\n" for line in response)
+        assert _fetch_json(f"{base_url}/tools/list")["tools"] == manifest["tools"]
     finally:
         process.terminate()
         try:
