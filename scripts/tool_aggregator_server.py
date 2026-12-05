@@ -20,6 +20,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from stelae_lib.config_overlays import config_home, require_home_path, runtime_path, state_home
+from stelae_lib.integrator.command_shell import command_for_shell
 from stelae_lib.integrator.stateful_runner import StatefulAggregatedToolRunner
 from stelae_lib.integrator.tool_aggregations import (
     AggregatedToolDefinition,
@@ -150,7 +151,7 @@ class PassthroughFuncMetadata(FuncMetadata):
 
 
 class ProxyCaller:
-    def __init__(self, base_url: str) -> None:
+    def __init__(self, base_url: str, *, aggregation_name: str = "") -> None:
         endpoint = base_url.strip()
         if not endpoint:
             endpoint = _DEFAULT_PROXY
@@ -159,6 +160,7 @@ class ProxyCaller:
         else:
             self.endpoint = endpoint.rstrip("/") + "/mcp"
         self._counter = itertools.count(1)
+        self._aggregation_name = aggregation_name
 
     async def __call__(
         self,
@@ -167,6 +169,11 @@ class ProxyCaller:
         timeout: float | None,
         server_name: str | None = None,
     ) -> Dict[str, Any]:
+        command = arguments.get("command")
+        if (self._aggregation_name == "workspace_shell_control" and server_name in (None, "sh")
+                and tool_name == "run_command" and isinstance(command, str) and command):
+            arguments = {**arguments, "command": command_for_shell(command)}
+            server_name = "sh"
         request_id = f"agg-{next(self._counter)}"
         payload = {
             "jsonrpc": "2.0",
@@ -216,7 +223,7 @@ def _register_aggregations(config: ToolAggregationConfig) -> None:
     )
     for aggregation in config.aggregations:
         proxy_base = _proxy_base_for(aggregation.proxy_url, config)
-        proxy_caller = ProxyCaller(proxy_base)
+        proxy_caller = ProxyCaller(proxy_base, aggregation_name=aggregation.name)
         if aggregation.state:
             runner = StatefulAggregatedToolRunner(
                 aggregation,

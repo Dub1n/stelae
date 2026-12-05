@@ -43,6 +43,22 @@ Tracked templates live under `config/`; human-edited overlays and bundle data li
 
 Core templates ship the essentials (custom tools, Stelae integrator, tool aggregator helper, 1mcp stdio agent, public 1mcp bridge, Go proxy, FastMCP bridge). Optional suites (filesystem helpers, memory, fetch, etc.) are installed via the folder-based starter bundle.
 
+### Command shell
+
+The starter bundle's `workspace_shell_control` → `execute_command` runs in
+non-interactive, non-login `/bin/bash` by default. To choose another shell,
+put `STELAE_COMMAND_SHELL=/bin/sh` (or another absolute executable path) in
+`${STELAE_ENV_FILE}` or `${STELAE_CONFIG_HOME}/.env.local`, then run
+`make render-proxy` and `pm2 restart mcp-proxy`. The shell must accept `-c`;
+the setting is an executable path, not a command line or MCP call argument.
+
+Stelae preserves the command server's `PATH`, the requested working directory,
+and stdin. It removes `BASH_ENV` and `ENV` for the selected shell rather than
+loading shell startup files. In Bash, use `set -o pipefail` when your
+command needs failed pipeline stages to affect the exit status. This
+setting applies to the starter aggregator, not direct calls to the raw
+downstream `run_command` tool.
+
 ## Environment Setup
 
 ### Prerequisites

@@ -71,7 +71,8 @@
         "{{STELAE_DIR}}/scripts/tool_aggregator_server.py"
       ],
       "env": {
-        "STELAE_TOOL_AGGREGATIONS": "{{STELAE_TOOL_AGGREGATIONS}}"
+        "STELAE_TOOL_AGGREGATIONS": "{{STELAE_TOOL_AGGREGATIONS}}",
+        "STELAE_COMMAND_SHELL": "{{STELAE_COMMAND_SHELL}}"
       }
     }
   }

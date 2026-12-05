@@ -67,6 +67,7 @@ def main() -> None:
         overlay_file=overlay_env,
         include_process_env=True,
     )
+    env_values.setdefault("STELAE_COMMAND_SHELL", "/bin/bash")
     required_paths = [
         "STELAE_CONFIG_HOME",
         "STELAE_STATE_HOME",

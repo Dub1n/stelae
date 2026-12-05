@@ -45,6 +45,12 @@ source ~/.nvm/nvm.sh && make up           # start pm2 services
 ```
 
 Install optional MCP suites at any time with `python scripts/install_stelae_bundle.py`.
+The starter bundle's `workspace_shell_control` runs commands in non-login
+`/bin/bash` by default. Set `STELAE_COMMAND_SHELL` to an absolute executable
+path in your Stelae `.env` or `.env.local` to choose another shell. See
+[command shell configuration](DEVELOPMENT.md#command-shell) for activation
+and scripting details.
+
 For OmO worker jobs, see the opt-in [OmO bundle](bundles/omo/README.md).
 It supports local approval or one-time-enabled direct dispatch. Herdr is
 only needed to open interactive tabs. A reviewed worker can opt in to the
