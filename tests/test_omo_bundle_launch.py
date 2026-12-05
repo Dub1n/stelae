@@ -165,13 +165,21 @@ class HerdrFixture:
             self.workspaces.append(row)
             result = {"workspace": row}
         elif command[:2] == ["tab", "create"]:
-            row = {"tab_id": "tab-0", "label": command[command.index("--label") + 1]}
+            label = command[command.index("--label") + 1]
+            tab_id = f"tab-{len(self.tabs)}"
+            pane_id = f"pane-{len(self.tabs)}"
+            row = {"tab_id": tab_id, "label": label, "workspace_id": command[command.index("--workspace") + 1]}
             self.tabs.append(row)
-            result = {"tab": row, "root_pane": {"pane_id": "pane-0"}}
+            result = {"tab": row, "root_pane": {"pane_id": pane_id}}
         elif command[:2] == ["tab", "list"]:
-            result = {"tabs": self.tabs}
+            workspace_id = command[command.index("--workspace") + 1]
+            result = {"tabs": [tab for tab in self.tabs if tab["workspace_id"] == workspace_id]}
         elif command[:2] == ["pane", "list"]:
-            result = {"panes": [{"tab_id": "tab-0", "pane_id": "pane-0"}]}
+            workspace_id = command[command.index("--workspace") + 1]
+            result = {"panes": [
+                {"tab_id": tab["tab_id"], "pane_id": f"pane-{index}"}
+                for index, tab in enumerate(self.tabs) if tab["workspace_id"] == workspace_id
+            ]}
         elif command[:2] == ["pane", "run"]:
             self.commands.append((command[2], shlex.split(command[3])))
             return subprocess.CompletedProcess(argv, self.exit_code, b"", b"")
@@ -257,6 +265,42 @@ def test_launch_creates_no_focus_workspace_and_consumes_one_exact_pane(
     assert "OPENAI_API_KEY" not in output.env and "PYTHONPATH" not in output.env
     with pytest.raises(mailbox.Refusal, match="herdr_identity_mismatch"):
         operator.run(args(job, "run"))
+
+
+def test_title_retry_keeps_first_title_and_launches_with_exact_label(job, monkeypatch):
+    first = mailbox.Brief(**job.model_dump(), brief="Discuss the fixture result", title="- Review 🧭")
+    retry = first.model_copy(update={"title": "Renamed"})
+    assert mailbox.submit(first)["title"] == "- Review 🧭"
+    assert mailbox.submit(retry) == {
+        "status": "queued", "request_id": job.request_id, "duplicate": True, "title": "- Review 🧭",
+    }
+    assert mailbox.result(job)["title"] == "- Review 🧭"
+    another = mailbox.Brief(
+        workspace=job.workspace, request_id="another-review", brief="Another brief", title="- Review 🧭",
+    )
+    mailbox.submit(another)
+    with mailbox.mailbox(mailbox.workspace(job.workspace), read_only=True) as conn:
+        assert mailbox.requests_for_title(conn, "- Review 🧭") == [another.request_id, job.request_id]
+
+    fake = HerdrFixture(count=1)
+    fake.tabs.append({"tab_id": "older-tab", "label": "- Review 🧭", "workspace_id": "workspace-0"})
+    approved, fingerprint = mailbox.review(job)
+    assert approved["title"] == "- Review 🧭"
+    monkeypatch.setattr(herdr, "linux_binary", lambda name: f"/fixture/{name}")
+    monkeypatch.setattr(herdr.subprocess, "run", fake.run)
+    assert operator.launch_approved(
+        args(job, "approve", herdr_session="route-1"), job, approved, fingerprint,
+    )["status"] == "approved"
+    assert fake.tabs[-1]["label"] == "- Review 🧭"
+    target = mailbox.workspace(job.workspace)
+    with mailbox.mailbox(target, read_only=True) as conn:
+        assert herdr.read_launch(conn, job).title == "- Review 🧭"
+
+
+@pytest.mark.parametrize("title", ["", " \t ", "x" * 121, "line\nbreak", "bell \x07"])
+def test_brief_rejects_invalid_title(job, title):
+    with pytest.raises(ValidationError):
+        mailbox.Brief(**job.model_dump(), brief="Brief", title=title)
 
 
 @pytest.mark.parametrize("count,exit_code,error,runs,status", [

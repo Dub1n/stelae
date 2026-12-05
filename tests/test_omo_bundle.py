@@ -144,6 +144,48 @@ async def test_omo_bundle_install_enables_native_tools_without_editing_user_conf
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("anyio_backend", ["asyncio"])
+async def test_assignment_titles_resolve_only_inside_the_workspace_and_exact_ids_win(tmp_path: Path) -> None:
+    config = tmp_path / "config"
+    config.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    install_omo(config)
+    workspace = {"workspace": str(tmp_path)}
+    first = {"request_id": "assignment-01", "title": "Y · Pollack two-sided rough AP"}
+    second = {"request_id": "assignment-02", "title": first["request_id"]}
+    async with custom_mcp(config, tmp_path) as session:
+        async def call(tool_name: str, **fields: str | int) -> dict:
+            response = await session.call_tool(tool_name, workspace | fields)
+            assert not response.isError and response.structuredContent is not None, response.content
+            return response.structuredContent
+
+        for assignment in (first, second):
+            receipt = await call("omo_send_brief", **assignment, brief="Review the test results.")
+            assert receipt == assignment | {"status": "queued", "duplicate": False}
+        retry = await call("omo_send_brief", request_id=first["request_id"], title="Do not rename",
+                           brief="Review the test results.")
+        assert retry == first | {"status": "queued", "duplicate": True}
+        for selector in (
+            {"title": first["title"]}, {"title": first["request_id"]},
+        ):
+            status = await call("omo_get_result", **selector)
+            assert status == first | {"status": "queued"}
+        assert await call("omo_get_result", request_id=second["request_id"], title=first["title"]) == (
+            second | {"status": "queued"}
+        )
+        wait = await call("omo_wait", title=first["title"], timeout_seconds=0)
+        assert (wait["title"], wait["request_id"], wait["status"]) == (first["title"], first["request_id"], "queued")
+        assert await call("omo_get_result", request_id="unknown-01", title=first["title"]) == {"error": "unknown_request"}
+        await call("omo_send_brief", workspace=str(other), request_id="other-job-01", title=first["title"],
+                   brief="Separate workspace.")
+        assert await call("omo_get_result", title=first["title"]) == first | {"status": "queued"}
+        await call("omo_send_brief", request_id="assignment-03", title=first["title"], brief="Distinct assignment.")
+        assert await call("omo_get_result", title=first["title"]) == {"error": "ambiguous_title"}
+        assert await call("omo_get_result", request_id=first["request_id"]) == first | {"status": "queued"}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
 async def test_installed_bundle_preserves_explicit_local_tool_by_name(tmp_path: Path) -> None:
     config = tmp_path
     local_health = {

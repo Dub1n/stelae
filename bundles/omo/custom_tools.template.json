@@ -19,6 +19,7 @@
         "properties": {
           "workspace": {"type": "string", "minLength": 1, "maxLength": 4096},
           "request_id": {"type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{7,63}$"},
+          "title": {"type": "string", "minLength": 1, "maxLength": 120, "description": "Optional printable, nonblank assignment title, displayed as the Herdr tab label. Retrying an existing request never changes its title."},
           "brief": {"type": "string", "minLength": 1, "maxLength": 4096},
           "no_tools": {"type": "boolean", "default": false, "description": "Opt out of tools for this job."},
           "inherit_profile_mcp": {"type": "boolean", "default": false, "description": "Allow this worker to load MCP server configuration from the selected OAuth profile. Incompatible with no_tools."},
@@ -31,7 +32,7 @@
     },
     {
       "name": "omo_send_followup",
-      "description": "Send to one exact live, owner-authorized OmO job by workspace and request ID. Normal means ordinary turn boundary; queue waits for settlement; steer requires the expected native turn. Use a unique retry key per logical send if retries are possible.",
+      "description": "Send to an owner-authorized OmO job by workspace and exact request ID or unique title. Normal or queue can reopen the exact saved session if the owner enabled closed-tab reopening. Steer requires a live turn. Use the returned request ID and the same retry key when retrying.",
       "command": "{{PYTHON}}",
       "args": ["-E", "{{STELAE_DIR}}/scripts/omo_jobs.py", "tool", "followup"],
       "timeout": 50,
@@ -40,18 +41,20 @@
         "properties": {
           "workspace": {"type": "string", "minLength": 1, "maxLength": 4096},
           "request_id": {"type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{7,63}$"},
+          "title": {"type": "string", "minLength": 1, "maxLength": 120, "description": "Exact, unique assignment title in this workspace. A request ID takes precedence. Does not rename the assignment."},
           "message": {"type": "string", "minLength": 1, "maxLength": 4096},
           "mode": {"type": "string", "enum": ["normal", "queue", "steer"], "default": "normal"},
           "expected_turn": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
           "retry_key": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"}
         },
-        "required": ["workspace", "request_id", "message"],
+        "required": ["workspace", "message"],
+        "anyOf": [{"required": ["request_id"]}, {"required": ["title"]}],
         "additionalProperties": false
       }
     },
     {
       "name": "omo_get_followup_result",
-      "description": "Read one follow-up send's receipt and bounded result by exact workspace, original request ID, and returned send ID. Does not change the original result or its acknowledgment.",
+      "description": "Read a follow-up receipt by workspace, original request ID or unique title, and returned send ID. Does not change the original result or its acknowledgment.",
       "command": "{{PYTHON}}",
       "args": ["-E", "{{STELAE_DIR}}/scripts/omo_jobs.py", "tool", "followup-result"],
       "timeout": 8,
@@ -60,16 +63,18 @@
         "properties": {
           "workspace": {"type": "string", "minLength": 1, "maxLength": 4096},
           "request_id": {"type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{7,63}$"},
+          "title": {"type": "string", "minLength": 1, "maxLength": 120, "description": "Exact, unique assignment title in this workspace. A request ID takes precedence."},
           "send_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
           "include_progress": {"type": "boolean", "default": false, "description": "Include the retained assistant progress before the final reply."}
         },
-        "required": ["workspace", "request_id", "send_id"],
+        "required": ["workspace", "send_id"],
+        "anyOf": [{"required": ["request_id"]}, {"required": ["title"]}],
         "additionalProperties": false
       }
     },
     {
       "name": "omo_get_result",
-      "description": "Read status and the bounded result for one known workspace and request ID. Does not list jobs or start work.",
+      "description": "Read status and the bounded result for one job in the workspace by exact request ID or unique title. Does not list jobs or start work.",
       "command": "{{PYTHON}}",
       "args": ["-E", "{{STELAE_DIR}}/scripts/omo_jobs.py", "tool", "result"],
       "timeout": 8,
@@ -78,9 +83,11 @@
         "properties": {
           "workspace": {"type": "string", "minLength": 1, "maxLength": 4096},
           "request_id": {"type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{7,63}$"},
+          "title": {"type": "string", "minLength": 1, "maxLength": 120, "description": "Exact, unique assignment title in this workspace. A request ID takes precedence."},
           "include_progress": {"type": "boolean", "default": false, "description": "Include the retained assistant progress before the final reply."}
         },
-        "required": ["workspace", "request_id"],
+        "required": ["workspace"],
+        "anyOf": [{"required": ["request_id"]}, {"required": ["title"]}],
         "additionalProperties": false
       }
     },
@@ -95,10 +102,12 @@
         "properties": {
           "workspace": {"type": "string", "minLength": 1, "maxLength": 4096},
           "request_id": {"type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{7,63}$"},
+          "title": {"type": "string", "minLength": 1, "maxLength": 120, "description": "Exact, unique assignment title in this workspace. A request ID takes precedence."},
           "timeout_seconds": {"type": "number", "minimum": 0, "maximum": 90, "default": 90},
           "cursor": {"anyOf": [{"type": "string", "pattern": "^[a-f0-9]{32}:[0-9]{1,10}$"}, {"type": "null"}]}
         },
-        "required": ["workspace", "request_id"],
+        "required": ["workspace"],
+        "anyOf": [{"required": ["request_id"]}, {"required": ["title"]}],
         "additionalProperties": false
       }
     },

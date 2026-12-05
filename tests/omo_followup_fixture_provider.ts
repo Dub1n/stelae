@@ -16,6 +16,19 @@ export default function fixtureProvider(pi: {
   const identity = process.env.STELAE_TEST_PROVIDER_ID;
   const toolGate = process.env.STELAE_TEST_PROVIDER_TOOL_GATE;
   const progress = process.env.STELAE_TEST_PROVIDER_PROGRESS;
+  if (process.env.STELAE_TEST_PROVIDER_REOPEN === "1") {
+    const response: Extract<Parameters<typeof faux.setResponses>[0][number], Function> = (context) => {
+      const messages = JSON.stringify(context.messages);
+      if (messages.includes("Reopened disposable follow-up.")) {
+        return fauxAssistantMessage(messages.includes("Original disposable assignment.") &&
+          messages.includes("First disposable follow-up.") ? "resumed with original history" : "history missing");
+      }
+      return fauxAssistantMessage("disposable reply");
+    };
+    faux.setResponses(Array.from({ length: 64 }, () => response));
+    pi.registerProvider(faux.provider);
+    return;
+  }
   if (identity) {
     pi.on("session_start", (_event, ctx) => writeFileSync(identity, ctx.sessionManager.getSessionId()));
   }

@@ -10,7 +10,7 @@ existing tunnel.
 | `omo_send_brief` | Submit a brief, then start one worker if the direct-dispatch and workspace subscription requirements are met. An identical retry does not create another job. Reusing the ID with a changed brief or launch option is rejected. |
 | `omo_get_result` | Read a known job's status and up to 8 KiB of retained result text. |
 | `omo_wait` | Wait up to 90 seconds, returning early at completion. Returns a bounded batch of buffered messages and a cursor for the next wait. |
-| `omo_send_followup` | Address an exact existing worker by workspace and original request ID. Returns a new send ID and the state confirmed so far. |
+| `omo_send_followup` | Address an authorized assignment and, when possible, reopen its saved session if its tab was closed. Returns a send ID and the state confirmed so far. |
 | `omo_get_followup_result` | Look up one follow-up by workspace, original request ID, and send ID without changing the original result. |
 | `omo_ack_completion` | Confirm that you received a specific completion event. Supply its envelope ID, request ID, and subscribed workspace. |
 
@@ -60,6 +60,38 @@ as a JSON object such as `{"project": "~/work/project"}`. Use the same
 workspace selection and request ID when resuming a wait cursor. Approval
 checks the exact stored text and the canonical directory before any launch.
 
+### Assignment titles
+
+`omo_send_brief` accepts an optional `title` of 1 to 120 printable Unicode
+characters. It must not be blank, and the exact text is preserved. Herdr uses
+it as the tab label without adding a hash. Without a title, Herdr keeps using
+the existing generated label. Titles can repeat.
+
+The first submission for a request ID sets its title. Retrying that request
+with any title does not rename the assignment or change deduplication.
+Existing conflicts for a reused request ID still apply.
+
+For `omo_get_result`, `omo_wait`, `omo_send_followup`, and
+`omo_get_followup_result`, an explicit `request_id` always takes precedence,
+even if a supplied title matches another assignment. An unknown explicit ID
+does not fall back to title lookup. With only a title, an exact request ID
+equal to the title text is selected first. Otherwise, lookup uses a
+case-sensitive exact title within the requested workspace. If multiple
+assignments match, the tool returns `ambiguous_title`; use `request_id` to
+select one.
+
+For follow-ups, title is only a selector. Use stable request IDs for retries
+and continuations, and provide `send_id` when retrieving a follow-up result.
+`omo_ack_completion` continues to require the exact request ID.
+
+When present, a title appears in assignment dispatch, status and result
+responses, and follow-up receipts. It is not added to completion webhooks or
+Slack alerts. For example:
+
+```json
+{"workspace":"~/work/project","request_id":"release-notes-17","title":"Release notes review","brief":"Review the release notes for accuracy."}
+```
+
 **OmO is required only to sign in and run jobs.** Queue, status,
 and result lookup use the private mailbox and do not launch it. Before the
 first run, sign in with the bundle's dedicated OmO profile:
@@ -90,8 +122,12 @@ options is rejected.
 and set the profile and exact name of an already running local Herdr session
 (`herdr session list` shows session names). The named Herdr workspace (default
 `OmO`) is created unfocused if absent. Duplicate matching names are refused.
-With an active exact or standing subscription when Events are enabled,
-one `omo_send_brief` call starts the worker without a confirmation in Herdr.
+Local agents using Stelae's existing stdio connector can call
+`omo_send_brief` directly. They do not need a Dot webhook subscription or a
+different submission argument. Local launches do not send Dot or Slack
+notifications. The shared HTTP entry point still requires an active exact or
+standing webhook subscription when Events are enabled; connecting to the
+HTTP listener on loopback does not change that policy.
 Identical retries never start a second worker.
 Remove the owner policy file to revert new submissions to queue-only.
 Jobs in the same project run one at a time. If a worker is busy, the next
@@ -99,12 +135,25 @@ request stays queued; repeat that exact request after the active job finishes.
 If a launch is uncertain, look up the existing request. A ticket that has
 already been claimed will never launch again on retry.
 
-### Follow up with a running worker
+### Subscribe from a local MCP session
 
-Use the original workspace and request ID while the worker is still live
-under the owner dispatch policy. The default `normal` mode stages the message
-for the worker's next ordinary turn boundary, or starts it from idle after the
-first reply has settled. `queue` explicitly uses native after-settlement
+The shared catalog keeps the bare `omo_*` tool names. In the local stdio
+connector, call `omo_subscribe_completion` with the workspace
+and exact request ID, then call `omo_next_completion` to receive the
+`omo.job_finished` event. You can register before sending the brief, or
+subscribe to an already-settled job. For a follow-up, also pass its `send_id`
+when subscribing. A wait that times out leaves the subscription active.
+Subscriptions belong to the current local connection; after reconnecting,
+subscribe again. This is a tool-based receive path, so local agents don't
+need a webhook or a native Events command. It does not create, replace, or
+acknowledge a Dot subscription.
+
+### Follow up with a worker
+
+Use the original workspace and request ID under the owner dispatch policy.
+The default `normal` mode stages the message for the worker's next ordinary
+turn boundary, or starts it from idle after the first reply has settled.
+`queue` explicitly uses native after-settlement
 delivery; `steer` explicitly targets the running turn and requires its native
 expected turn. A steer may be admitted immediately, but it does not interrupt
 an in-flight provider call.
@@ -117,6 +166,25 @@ command that might already have sent the message. `pending_boundary`,
 Use the returned send ID to look up the receipt. Use a new retry key for each
 intentional send, including repeated identical messages; reuse that key only
 when retrying that same send. Omitting it makes every call a new send.
+
+Set `"reopen_closed_tabs": true` in the owner’s `omo-dispatch.json` to enable
+automatic reopening for new direct-dispatch workers. It is off by default
+because workers with this setting keep an OmO transcript in an owner-only
+directory inside their Stelae mailbox. The transcript can contain
+the original brief, conversation, and tool output; it is kept with the job's
+local state, not sent to Slack or included in completion events. Headless
+workers and unnamed local Herdr launches do not gain transcript retention.
+
+If the first reply settled and the tab is confirmed closed, `normal` and
+`queue` can reopen the exact saved conversation in an unfocused tab and stage
+the message. `tab_reopened: true` confirms tab creation, not message delivery.
+A tab that is still open, even if renamed, is never replaced. If another tab
+has the saved title or original generated label in that Herdr workspace,
+automatic reopening refuses rather than guessing. `steer` cannot reopen a
+tab because it requires a live turn. A job launched before transcript
+retention cannot be reopened; Stelae will not replay its original brief.
+An uncertain tab creation is not automatically retried. Follow-ups left
+unconfirmed by a worker that closed are not automatically resent.
 
 ```sh
 python scripts/omo_jobs.py followup "$HOME/work/project" request-0001 \
@@ -257,7 +325,7 @@ repos without setting up subscriptions for them separately. The
 `{"workspace":"..."}` filter still works. If both match, the exact filter
 wins and only one event is delivered.
 
-When Events are enabled and neither subscription is active,
+For HTTP callers, when Events are enabled and neither subscription is active,
 `omo_send_brief` queues the job and returns `workspace_subscription_required`
 with the standing filter. Dot supplies its native webhook credentials and
 can then retry the same request ID, brief, and tool mode. Stelae cannot

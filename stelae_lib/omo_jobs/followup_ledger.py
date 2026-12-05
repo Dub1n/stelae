@@ -12,7 +12,7 @@ from pydantic import Field, StringConstraints, model_validator
 
 from . import progress
 from .herdr import Launch
-from .mailbox import RESULT_BYTES, BriefText, Refusal, Ticket
+from .mailbox import RESULT_BYTES, BriefText, Refusal, Ticket, title_in
 from .wait import visible
 
 
@@ -32,6 +32,8 @@ class Followup(Ticket):
 class FollowupReceipt(progress.WithProgress):
     send_id: str
     status: str
+    request_id: NotRequired[str]
+    title: NotRequired[str]
     turn_id: NotRequired[int]
     output: NotRequired[str]
     truncated: NotRequired[bool]
@@ -153,6 +155,9 @@ def receipt(conn: sqlite3.Connection, ticket: Ticket, send_id: str, *, include_p
         raise Refusal("followup_not_found")
     status, turn_id, output, truncated, native_id = row
     result = FollowupReceipt(send_id=send_id, status=status)
+    if (title := title_in(conn, ticket.request_id)) is not None:
+        result["title"] = title
+        result["request_id"] = ticket.request_id
     if turn_id is not None:
         result["turn_id"] = turn_id
     if output is not None:
@@ -172,12 +177,15 @@ def applied(conn: sqlite3.Connection, ticket: Ticket, launch: Launch, send_id: s
             or turn_id < launch.initial_turn or (launch.state != "started" and turn_id == launch.initial_turn)):
         return False
     _schema(conn)
-    return conn.execute("""UPDATE omo_followup_sends SET state='applied', turn_id=?
+    identity = (send_id, ticket.request_id, launch.token, launch.session_id)
+    changed = conn.execute("""UPDATE omo_followup_sends SET state='applied', turn_id=?
         WHERE send_id=? AND request_id=? AND launch_token=? AND session_id=?
         AND state IN ('reserved', 'claimed', 'queued', 'admitted')
         AND NOT EXISTS (SELECT 1 FROM omo_followup_turns WHERE launch_token=? AND session_id=? AND turn_id=?)""",
-        (turn_id, send_id, ticket.request_id, launch.token, launch.session_id,
-         launch.token, launch.session_id, turn_id)).rowcount == 1
+        (turn_id, *identity, launch.token, launch.session_id, turn_id)).rowcount
+    return changed == 1 or conn.execute("""SELECT 1 FROM omo_followup_sends
+        WHERE send_id=? AND request_id=? AND launch_token=? AND session_id=? AND turn_id=? AND state='applied'""",
+        (*identity, turn_id)).fetchone() is not None
 
 
 def settle(conn: sqlite3.Connection, ticket: Ticket, launch: Launch, turn_id: int, text: str,
@@ -212,6 +220,30 @@ def stage_control(conn: sqlite3.Connection, request: Followup, launch: Launch) -
     if request.mode == "normal":
         raise Refusal("invalid_followup_mode")
     return _stage(conn, request, launch)
+
+
+def retire_uncertain(conn: sqlite3.Connection, launch: Launch) -> None:
+    """Do not replay pending or partly applied sends from a closed worker."""
+    conn.execute("""UPDATE omo_followup_sends SET state='not_confirmed'
+        WHERE launch_token=? AND session_id=?
+        AND state IN ('reserved','pending_boundary','pending_control','claimed','applied','queued','admitted')""",
+        (launch.token, launch.session_id))
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='omo_followup_boundary' AND type='table'").fetchone():
+        conn.execute("""DELETE FROM omo_followup_boundary WHERE send_id IN (
+            SELECT send_id FROM omo_followup_sends WHERE launch_token=? AND session_id=? AND state='not_confirmed'
+        )""", (launch.token, launch.session_id))
+
+
+def stage_reopen(conn: sqlite3.Connection, request: Followup, launch: Launch) -> tuple[str, str, bool]:
+    _schema(conn)
+    retire_uncertain(conn, launch)
+    return _stage(conn, request, launch)
+
+
+def last_turn(conn: sqlite3.Connection, launch: Launch) -> int:
+    row = conn.execute("SELECT max(turn_id) FROM omo_followup_sends WHERE launch_token=? AND session_id=?",
+                       (launch.token, launch.session_id)).fetchone()
+    return max(launch.initial_turn or 0, row[0] or 0)
 
 
 def _stage(conn: sqlite3.Connection, request: Followup, launch: Launch) -> tuple[str, str, bool]:

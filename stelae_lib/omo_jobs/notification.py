@@ -31,6 +31,8 @@ def enabled() -> bool:
 
 def notify(ticket: Ticket, target: Path) -> str:
     proof = verified_completion(ticket, target)
+    if proof.local_origin:
+        return "local_completion_available"
     if not enabled():
         return slack.notify(slack.Delivery(ticket, target, proof.state), proof.recipient)
     return schedule(ticket, target, "deliver", events_enabled=True)
@@ -68,6 +70,8 @@ def deliver(args: Namespace) -> dict[str, str | int]:
     ticket = Ticket(workspace=args.workspace, request_id=args.request_id)
     target = _target(ticket.workspace)
     proof = verified_completion(ticket, target)
+    if proof.local_origin:
+        return {"event_attempts": 0, "relay": "local_completion_available"}
     state = proof.state
     attempts = events.publish(ticket, state, target=target)
     return finish_delivery(ticket, target, state, proof.recipient, attempts)

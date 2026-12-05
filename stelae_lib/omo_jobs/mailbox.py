@@ -23,6 +23,15 @@ Alias = Annotated[str, StringConstraints(pattern=ALIAS_PATTERN)]
 RequestId = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{7,63}$")]
 
 
+def _title(text: str) -> str:
+    if not text.strip() or not text.isprintable():
+        raise ValueError("title must be 1–120 printable, nonblank characters")
+    return text
+
+
+Title = Annotated[str, StringConstraints(min_length=1, max_length=120), AfterValidator(_title)]
+
+
 def _exact_brief(text: str) -> str:
     if not text.strip() or "\0" in text or len(text.encode("utf-8", errors="strict")) > MAX_BYTES:
         raise ValueError("brief must be nonempty UTF-8 within the byte limit")
@@ -43,6 +52,7 @@ class Ticket(Empty):
 
 class Brief(Ticket):
     brief: BriefText
+    title: Title | None = None
     no_tools: bool = False
     no_approve: bool = False
     auto_permission_preset: bool = False
@@ -72,6 +82,7 @@ class Refusal(Exception):
 class Approval(DirectoryScope):
     kind: Literal["brief"]
     brief: str
+    title: NotRequired[str]
     no_tools: NotRequired[Literal[True]]
     no_approve: NotRequired[Literal[True]]
     auto_permission_preset: NotRequired[Literal[True]]
@@ -109,11 +120,13 @@ class Submission(TypedDict):
     status: str
     request_id: str
     duplicate: bool
+    title: NotRequired[str]
 
 
 class Result(progress.WithProgress):
     status: str
     request_id: str
+    title: NotRequired[str]
     output: NotRequired[str]
     truncated: NotRequired[bool]
 
@@ -198,6 +211,29 @@ def _digest(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+def title_in(conn: sqlite3.Connection, request_id: str) -> str | None:
+    """Return the immutable first-submission title, if one was supplied."""
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='omo_titles'"
+    ).fetchone()
+    if exists is None:
+        return None
+    row = conn.execute("SELECT title FROM omo_titles WHERE request_id=?", (request_id,)).fetchone()
+    return None if row is None else row[0]
+
+
+def requests_for_title(conn: sqlite3.Connection, title: str) -> list[str]:
+    """Return at most two request IDs with an exact stored title."""
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='omo_titles'"
+    ).fetchone()
+    if exists is None:
+        return []
+    return [row[0] for row in conn.execute(
+        "SELECT request_id FROM omo_titles WHERE title=? ORDER BY request_id LIMIT 2", (title,),
+    )]
+
+
 def submit(job: Brief) -> Submission:
     if job.no_tools and job.inherit_profile_mcp:
         raise Refusal("inherit_profile_mcp_no_tools_conflict")
@@ -229,7 +265,11 @@ def submit(job: Brief) -> Submission:
                                                  (job.request_id,)).fetchone())
             if row[0] != fingerprint and not legacy_match:
                 raise Refusal("request_conflict")
-            return Submission(status=row[1], request_id=job.request_id, duplicate=True)
+            saved_title = title_in(conn, job.request_id)
+            response = Submission(status=row[1], request_id=job.request_id, duplicate=True)
+            if saved_title is not None:
+                response["title"] = saved_title
+            return response
         total, active = conn.execute(
             "SELECT count(*), count(CASE WHEN state IN ('queued','running') THEN 1 END) FROM jobs"
         ).fetchone()
@@ -238,7 +278,14 @@ def submit(job: Brief) -> Submission:
         conn.execute("INSERT INTO jobs(request_id,fingerprint,brief,state) VALUES(?,?,?,'queued')",
                      (job.request_id, fingerprint, job.brief))
         conn.execute("INSERT INTO authorizations VALUES(?,?)", (job.request_id, encoded))
-        return Submission(status="queued", request_id=job.request_id, duplicate=False)
+        response = Submission(status="queued", request_id=job.request_id, duplicate=False)
+        if job.title is not None:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS omo_titles (request_id TEXT PRIMARY KEY, title TEXT NOT NULL)"
+            )
+            conn.execute("INSERT INTO omo_titles VALUES(?,?)", (job.request_id, job.title))
+            response["title"] = job.title
+        return response
 
 
 def result_in(conn: sqlite3.Connection, ticket: Ticket) -> Result:
@@ -249,6 +296,9 @@ def result_in(conn: sqlite3.Connection, ticket: Ticket) -> Result:
     if row is None:
         raise Refusal("unknown_request")
     response = Result(status=row[0], request_id=ticket.request_id)
+    title = title_in(conn, ticket.request_id)
+    if title is not None:
+        response["title"] = title
     if row[0] == "complete":
         response["output"], clipped = visible(row[1] or "", RESULT_BYTES)
         response["truncated"] = bool(row[2]) or clipped
@@ -285,6 +335,7 @@ def review(ticket: Ticket) -> tuple[Approval, str]:
             raise Refusal("not_queued")
         saved = conn.execute("SELECT payload FROM authorizations WHERE request_id=?",
                              (ticket.request_id,)).fetchone() if _has_authorizations(conn) else None
+        saved_title = title_in(conn, ticket.request_id)
     fingerprint, brief = row
     try:
         if saved:
@@ -299,7 +350,10 @@ def review(ticket: Ticket) -> tuple[Approval, str]:
             parsed = _StoredApproval(kind="brief", brief=brief, **directory_scope(target / "workspace"))
     except (ValidationError, UnicodeError):
         raise Refusal("approval_mismatch") from None
-    return parsed.payload(), fingerprint
+    payload = parsed.payload()
+    if saved_title is not None:
+        payload["title"] = saved_title
+    return payload, fingerprint
 
 
 def claim_in(conn: sqlite3.Connection, ticket: Ticket, fingerprint: str | None = None) -> None:

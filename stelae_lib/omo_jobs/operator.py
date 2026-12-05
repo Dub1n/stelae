@@ -42,12 +42,14 @@ class LaunchResult(TypedDict):
     status: Literal["approved"]
     request_id: str
     consumer: Literal["herdr"]
+    title: NotRequired[str]
 
 
 class HeadlessResult(TypedDict):
     status: slack.Terminal
     request_id: str
     relay: str
+    title: NotRequired[str]
     error: NotRequired[str]
 
 
@@ -77,6 +79,16 @@ def _stelae_env() -> dict[str, str]:
 
 def _agent_env(target: Path) -> dict[str, str]:
     return {**profile_env(target), "PATH": herdr.LINUX_PATH}
+
+
+def _pane_command(ticket: Ticket, selection: str, action: Literal["run", "resume"], *,
+                  retain_session: bool = False) -> str:
+    binary = os.path.abspath(sys.executable)  # Keep the venv interpreter path, not its symlink target.
+    env = {"PATH": herdr.LINUX_PATH, **_stelae_env()}
+    assignments = [f"{key}={value}" for key, value in env.items()]
+    flags = ["--retain-session"] if retain_session else []
+    return shlex.join(["exec", "/usr/bin/env", *assignments, binary, "-E", str(herdr.SCRIPT),
+                       "--profile-workspace", selection, *flags, action, ticket.workspace, ticket.request_id])
 
 
 def _profile(selection: str | None, *, inherit_profile_mcp: bool = False) -> Path:
@@ -117,7 +129,8 @@ def _login(selection: str) -> NoReturn:
     os.execve(binary, [binary, *_agent_flags(no_tools=True, no_approve=True)], env)
 
 
-def launch_approved(args: argparse.Namespace, ticket: Ticket, payload: Approval, fingerprint: str) -> LaunchResult:
+def launch_approved(args: argparse.Namespace, ticket: Ticket, payload: Approval, fingerprint: str, *,
+                    local_origin: bool = False) -> LaunchResult:
     """Use only after local review or the caller's explicitly configured owner policy.
 
     A named session selects noninteractive Herdr dispatch. Routing arguments come
@@ -127,7 +140,7 @@ def launch_approved(args: argparse.Namespace, ticket: Ticket, payload: Approval,
     if review(ticket) != (payload, fingerprint) or workspace(ticket.workspace).resolve(strict=True) != target:
         raise Refusal("approval_mismatch")
     route = herdr.Route(args.herdr_workspace, getattr(args, "herdr_session", None))
-    if route.session_name is not None:
+    if route.session_name is not None and not local_origin:
         from . import events, notification
 
         if notification.enabled() and not events.subscription_ready(target):
@@ -138,18 +151,17 @@ def launch_approved(args: argparse.Namespace, ticket: Ticket, payload: Approval,
     if inherit_profile_mcp and no_tools:
         raise Refusal("inherit_profile_mcp_no_tools_conflict")
     subscription = _profile(selection, inherit_profile_mcp=inherit_profile_mcp)
-    recipient = slack.destination(args.slack_token_file, getattr(args, "slack_channel", None))
-    binary = os.path.abspath(sys.executable)  # Keep the venv interpreter path, not its symlink target.
-    env = {"PATH": herdr.LINUX_PATH, **_stelae_env()}
-    assignments = [f"{key}={value}" for key, value in env.items()]
-    command = shlex.join(["exec", "/usr/bin/env", *assignments, binary, "-E", str(herdr.SCRIPT),
-                          "--profile-workspace", selection, "run", ticket.workspace, ticket.request_id])
+    recipient = None if local_origin else slack.destination(args.slack_token_file, getattr(args, "slack_channel", None))
+    command = _pane_command(ticket, selection, "run", retain_session=getattr(args, "retain_session", False))
     approved = herdr.Dispatch(ticket, payload, fingerprint, route, subscription,
                               str(recipient.path) if recipient else None,
                               recipient.channel if recipient else None,
-                              no_tools)
+                              no_tools, local_origin=local_origin)
     herdr.dispatch(target, approved, command)
-    return {"status": "approved", "request_id": ticket.request_id, "consumer": "herdr"}
+    response = LaunchResult(status="approved", request_id=ticket.request_id, consumer="herdr")
+    if (title := payload.get("title")) is not None:
+        response["title"] = title
+    return response
 
 
 def _run_tui(args: argparse.Namespace, ticket: Ticket) -> NoReturn:
@@ -179,6 +191,11 @@ def _run_tui(args: argparse.Namespace, ticket: Ticket) -> NoReturn:
         no_approve=bool(launch.payload.get("no_approve")),
         auto_permission_preset=launch.session_name is None or bool(launch.payload.get("auto_permission_preset")),
     )
+    if launch.session_name is not None and getattr(args, "retain_session", False):
+        from .retained_session import retain
+
+        flags.remove("--no-session")
+        flags.extend(("--session-dir", str(retain(target, ticket, launch))))
     argv = [binary, *flags, "-e", str(HOOK), "--", prompt]
     if launch.session_name is None:
         os.execve(binary, argv, env)
@@ -268,6 +285,8 @@ def _headless(args: argparse.Namespace, ticket: Ticket) -> HeadlessResult:
 
     response = HeadlessResult(status=status, request_id=ticket.request_id,
                               relay=notify(ticket, target))
+    if title := payload.get("title"):
+        response["title"] = title
     if output is None:
         response["error"] = error
     return response
@@ -289,6 +308,10 @@ def run(args: argparse.Namespace) -> LaunchResult | HeadlessResult | completion.
             return _headless(args, ticket)
         case "run":
             _run_tui(args, ticket)
+        case "resume":
+            from .reopen import run_resumed
+
+            run_resumed(ticket, args.profile_workspace)
         case "event":
             return completion.commit_event(ticket, sys.stdin.buffer)
         case _:

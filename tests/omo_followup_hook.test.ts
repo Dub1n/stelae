@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, jest, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -105,6 +105,115 @@ test("the idle wake starts a send only after the original settles", async () => 
     });
   } finally {
     handlers.get("session_shutdown")?.({}, ctx);
+    rmSync(target, { recursive: true });
+  }
+});
+
+test("resume startup keeps the first receipt's persisted turn after an uncertain write", () => {
+  const target = mkdtempSync(join(tmpdir(), "stelae-resume-fixture-"));
+  const handlers = new Map<string, Parameters<API["on"]>[1]>();
+  const branch: unknown[] = [];
+  const ctx: Context = {
+    cwd: "/fixture/cwd",
+    agentDir: "/fixture/agent",
+    isIdle: () => true,
+    sessionManager: { getSessionId: () => "resumed-session", getBranch: () => branch },
+  };
+  const events: Array<{ action: string; data?: Record<string, unknown> }> = [];
+  let pending: { send_id: string; message: string } | undefined = {
+    send_id: "resumed-send", message: "continue the saved assignment",
+  };
+  let sent: Omit<Draft, "type"> | undefined;
+  let lostAppliedReply = false;
+  jest.useFakeTimers();
+  registerFollowup({
+    on: (name, handler) => { handlers.set(name, handler); },
+    sendMessage: (message, options) => {
+      expect(options.triggerTurn).toBe(true);
+      sent = message;
+    },
+  }, {
+    python: "/fixture/python", script: "/fixture/script", target, request: "request-id",
+    token: "fixture", pane: "fixture", active: () => true, originalFinished: () => true,
+    bounded: (text) => ({ text, clipped: false }),
+    resume: { sessionId: "resumed-session", turnHighWater: 41 },
+  }, (_ctx, action, data) => {
+    events.push({ action, data });
+    if (action === "claim_boundary" && pending) {
+      const claimed = pending;
+      pending = undefined;
+      return { pending: claimed };
+    }
+    if (action === "applied") {
+      if (lostAppliedReply) return { applied: true };
+      lostAppliedReply = true;
+    }
+    return action === "settled" ? { settled: true } : undefined;
+  });
+  const emit = (name: string, event: Event = {}) => handlers.get(name)?.(event, ctx);
+  try {
+    emit("session_start", { reason: "startup" });
+    jest.advanceTimersByTime(50);
+    expect(sent).toEqual({
+      customType: "stelae-followup", content: "continue the saved assignment", display: true,
+      details: { stelae_send_id: "resumed-send" },
+    });
+    branch.push({ type: "custom_message", customType: "stelae-followup", content: "continue the saved assignment",
+      display: true,
+      details: { stelae_send_id: "resumed-send" } } satisfies Draft);
+    emit("turn_start", { turnIndex: 0 });
+    emit("turn_end", { turnIndex: 0, outcome: "completed",
+      message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "resumed reply" }] } });
+    expect(events.filter(({ action }) => ["ready", "applied", "settled"].includes(action))).toEqual([
+      { action: "ready", data: { worker_pid: process.pid, cwd: "/fixture/cwd", agent_dir: "/fixture/agent" } },
+      { action: "applied", data: { send_id: "resumed-send", turn_id: 42 } },
+      { action: "applied", data: { send_id: "resumed-send", turn_id: 42 } },
+      { action: "settled", data: { turn_id: 42, text: "resumed reply", clipped: false, failed: false,
+        progress_tail: { blocks: [], gap: false, truncated: false } } },
+    ]);
+  } finally {
+    emit("session_shutdown");
+    jest.useRealTimers();
+    rmSync(target, { recursive: true });
+  }
+});
+
+test("resume receiver stays disabled after its session identity changes", () => {
+  const target = mkdtempSync(join(tmpdir(), "stelae-resume-session-fixture-"));
+  const handlers = new Map<string, Parameters<API["on"]>[1]>();
+  const branch: unknown[] = [];
+  let sessionId = "resumed-session";
+  const ctx: Context = {
+    cwd: "/fixture/cwd",
+    agentDir: "/fixture/agent",
+    isIdle: () => false,
+    sessionManager: { getSessionId: () => sessionId, getBranch: () => branch },
+  };
+  const events: Array<{ action: string; data?: Record<string, unknown> }> = [];
+  registerFollowup({
+    on: (name, handler) => { handlers.set(name, handler); },
+    sendMessage: () => { throw new Error("a changed session must not receive a follow-up"); },
+  }, {
+    python: "/fixture/python", script: "/fixture/script", target, request: "request-id",
+    token: "fixture", pane: "fixture", active: () => true, originalFinished: () => true,
+    bounded: (text) => ({ text, clipped: false }),
+    resume: { sessionId: "resumed-session", turnHighWater: 8 },
+  }, (_ctx, action, data) => {
+    events.push({ action, data });
+    return undefined;
+  });
+  const emit = (name: string, event: Event = {}) => handlers.get(name)?.(event, ctx);
+  try {
+    emit("session_start", { reason: "startup" });
+    sessionId = "different-session";
+    emit("turn_start", { turnIndex: 0 });
+    sessionId = "resumed-session";
+    emit("turn_start", { turnIndex: 0 });
+    expect(events).toEqual([
+      { action: "ready", data: { worker_pid: process.pid, cwd: "/fixture/cwd", agent_dir: "/fixture/agent" } },
+    ]);
+  } finally {
+    emit("session_shutdown");
     rmSync(target, { recursive: true });
   }
 });

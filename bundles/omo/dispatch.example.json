@@ -1,5 +1,6 @@
 {
   "herdr_session": "default",
   "herdr_workspace": "OmO",
-  "profile_workspace": "~/work/example"
+  "profile_workspace": "~/work/example",
+  "reopen_closed_tabs": false
 }

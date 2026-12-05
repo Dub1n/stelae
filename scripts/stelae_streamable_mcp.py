@@ -25,6 +25,7 @@ from mcp.server.lowlevel import NotificationOptions
 
 from stelae_lib.config_overlays import config_home, load_layered_env
 from stelae_lib.integrator.core import StelaeIntegratorService
+from stelae_lib.streamable_omo_bridge import LocalOmoBridge
 
 DEFAULT_PROXY_BASE = "http://localhost:9090"
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -276,6 +277,7 @@ _PROMPT_DESCRIPTIONS: dict[str, str | None] = {}
 PROXY_MODE = False
 _CATALOG_SESSION: Any | None = None
 _CATALOG_SNAPSHOT: tuple[str, ...] | None = None
+_LOCAL_OMO_BRIDGE = LocalOmoBridge()
 
 
 def _next_rpc_id(method: str) -> str:
@@ -565,11 +567,21 @@ def _tool_catalog_key(tools: list[types.Tool]) -> tuple[str, ...]:
 async def _proxy_list_tools(self: FastMCP) -> list[types.Tool]:
     global _CATALOG_SESSION, _CATALOG_SNAPSHOT
     tools = await _read_proxy_tools()
+    session_id = None
     if TRANSPORT == "stdio":
         try:
-            _CATALOG_SESSION = self._mcp_server.request_context.session
+            session = self._mcp_server.request_context.session
         except LookupError:
-            _CATALOG_SESSION = None
+            session = None
+        _CATALOG_SESSION = session
+        session_id = id(session) if session is not None else None
+    tools = _LOCAL_OMO_BRIDGE.catalog(
+        tools,
+        session_id=session_id,
+        stdio=TRANSPORT == "stdio",
+        proxy_base=PROXY_BASE,
+    )
+    if TRANSPORT == "stdio":
         _CATALOG_SNAPSHOT = _tool_catalog_key(tools)
     return tools
 
@@ -581,6 +593,25 @@ async def _proxy_call_tool(
 ) -> Iterable[types.Content] | tuple[Iterable[types.Content], Dict[str, Any]]:
     if _is_manage_tool(name):
         return await _call_manage_tool(arguments or {})
+    async def call_proxy_tool(
+        tool_name: str,
+        payload: dict[str, str | bool],
+        *,
+        read_timeout: float,
+    ) -> dict[str, Any]:
+        return await _proxy_jsonrpc(
+            "tools/call",
+            {"name": tool_name, "arguments": payload},
+            read_timeout=read_timeout,
+        )
+
+    local_result = await _LOCAL_OMO_BRIDGE.call(
+        name,
+        arguments or {},
+        call_tool=call_proxy_tool,
+    )
+    if local_result is not None:
+        return [types.TextContent(type="text", text=json.dumps(local_result))], local_result
     params = {"name": name, "arguments": arguments or {}}
     result = await _proxy_jsonrpc("tools/call", params, read_timeout=PROXY_CALL_TIMEOUT)
     debug_hit = DEBUG_ALL_TOOLS
@@ -818,7 +849,14 @@ async def _refresh_proxy_catalog() -> None:
     previous = _CATALOG_SNAPSHOT
     try:
         with anyio.fail_after(CATALOG_POLL_INTERVAL):
-            snapshot = _tool_catalog_key(await _read_proxy_tools())
+            tools = await _read_proxy_tools()
+            tools = _LOCAL_OMO_BRIDGE.catalog(
+                tools,
+                session_id=id(_CATALOG_SESSION),
+                stdio=TRANSPORT == "stdio",
+                proxy_base=PROXY_BASE,
+            )
+            snapshot = _tool_catalog_key(tools)
     except (RuntimeError, TimeoutError) as exc:
         LOGGER.debug("Proxy catalog poll failed: %s", exc)
         return

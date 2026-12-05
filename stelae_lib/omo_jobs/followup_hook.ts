@@ -11,12 +11,15 @@ type WorkerCall = (ctx: Context, action: string, data?: Record<string, unknown>)
   pending?: Partial<Input> | null; applied?: boolean; settled?: boolean;
 } | undefined;
 type NativeObservation = { turn_id: number; text: string; failed: boolean; clipped: boolean; progress_tail: ProgressTail };
+type BoundaryTurn = { id: number; latest: number; sendId: string; applied: boolean };
+type BoundaryReceipt = { turn: BoundaryTurn; result: NativeObservation; retries: number };
 type Setup = {
   python: string; script: string; target: string; request: string; token: string; pane: string;
   active(ctx: Context): boolean;
   originalFinished(): boolean;
   followupObserved?(): void;
   bounded(text: string): { text: string; clipped: boolean };
+  resume?: { sessionId: string; turnHighWater: number };
 };
 
 function hasInput(ctx: Context, id: string): boolean {
@@ -46,17 +49,37 @@ export function registerFollowup(pi: API, setup: Setup, workerCall?: WorkerCall)
   const { python, script, target, request, token, pane } = setup;
   const database = join(target, "mailbox.sqlite");
   let waiting: Input | undefined;
-  let running: { id: number; latest: number } | undefined;
+  let running: BoundaryTurn | undefined;
+  let pendingBoundary: BoundaryReceipt | undefined;
   let context: Context | undefined;
   let watching = false;
   // The engine's turnIndex resets on every agent_start; this counter belongs to the launch.
   let turnSequence: number | undefined;
+  let startupSession: string | undefined;
+  let disabled = false;
   let activeTurn: number | undefined;
   const seenNative = new Set<string>();
   const pendingNative = new Map<string, NativeObservation>();
   let nativeTurn: { id: number; deliveries: string[] } | undefined;
   let progress = new ProgressTail();
   let idleWake: ReturnType<typeof setTimeout> | undefined;
+  const active = (ctx: Context) => {
+    if (setup.resume) {
+      if (disabled || startupSession === undefined) return false;
+      if (ctx.sessionManager.getSessionId() !== startupSession) {
+        disabled = true;
+        return false;
+      }
+    }
+    return setup.active(ctx);
+  };
+  const startWatching = (ctx: Context) => {
+    if (watching) return;
+    if (ctx.cwd && ctx.agentDir) call(ctx, "ready", { worker_pid: process.pid, cwd: ctx.cwd, agent_dir: ctx.agentDir });
+    for (const id of nativeIds(ctx)) seenNative.add(id);
+    watchFile(database, { interval: 500, persistent: false }, wake);
+    watching = true;
+  };
   const call: WorkerCall = workerCall ?? ((ctx, action, data = {}) => {
     const response = spawnSync(python, ["-E", script, "followup-worker", target, request], {
       env: process.env, input: JSON.stringify({ action, token, pane_id: pane,
@@ -67,7 +90,7 @@ export function registerFollowup(pi: API, setup: Setup, workerCall?: WorkerCall)
     try { return JSON.parse(response.stdout); } catch { return undefined; }
   });
   const claim = (ctx: Context): Input | undefined => {
-    if (waiting || running || !setup.active(ctx) || ctx.engineTurnsHeld?.()) return undefined;
+    if (waiting || running || pendingBoundary || !active(ctx) || ctx.engineTurnsHeld?.()) return undefined;
     const pending = call(ctx, "claim_boundary")?.pending;
     if (typeof pending?.send_id === "string" && typeof pending.message === "string") {
       return { send_id: pending.send_id, message: pending.message };
@@ -87,16 +110,34 @@ export function registerFollowup(pi: API, setup: Setup, workerCall?: WorkerCall)
     return added;
   };
   const flushNative = (ctx: Context) => {
-    if (!setup.active(ctx)) return;
+    if (!active(ctx)) return;
     for (const [delivery_id, result] of pendingNative) {
       if (call(ctx, "native_settled", { delivery_id, ...result })?.settled === true) {
         pendingNative.delete(delivery_id);
       }
     }
   };
+  const flushBoundary = (ctx: Context) => {
+    const boundary = pendingBoundary;
+    if (!boundary || !active(ctx)) return;
+    const { turn, result } = boundary;
+    if (!turn.applied) {
+      const applied = call(ctx, "applied", { send_id: turn.sendId, turn_id: turn.id })?.applied;
+      if (applied === false) {
+        pendingBoundary = undefined;
+        return;
+      }
+      turn.applied = applied === true;
+    }
+    if ((turn.applied && call(ctx, "settled", result) !== undefined) || ++boundary.retries >= 6) {
+      pendingBoundary = undefined;
+    } else {
+      scheduleWake(250);
+    }
+  };
   const drainControl = (ctx: Context) => {
     const engine = pi.session;
-    if (!setup.active(ctx) || !engine || typeof engine.admitExternalMessage !== "function" ||
+    if (!active(ctx) || !engine || typeof engine.admitExternalMessage !== "function" ||
         typeof engine.admissionGate !== "function") return;
     const input = call(ctx, "claim_control")?.pending;
     if (typeof input?.send_id !== "string" || typeof input.message !== "string") return;
@@ -123,6 +164,7 @@ export function registerFollowup(pi: API, setup: Setup, workerCall?: WorkerCall)
     if (!ctx) return;
     // Native send receipts can arrive after a very fast reply. Keep observations in
     // memory and retry on mailbox changes instead of matching by text or time.
+    flushBoundary(ctx);
     flushNative(ctx);
     drainControl(ctx);
     if (!setup.originalFinished() || !ctx.isIdle()) return;
@@ -133,33 +175,40 @@ export function registerFollowup(pi: API, setup: Setup, workerCall?: WorkerCall)
       pi.sendMessage(message, { triggerTurn: true });
     }
   };
-  const scheduleWake = () => {
+  const scheduleWake = (delay = 50) => {
     if (idleWake) clearTimeout(idleWake);
-    idleWake = setTimeout(wake, 50);
+    idleWake = setTimeout(wake, delay);
     idleWake.unref();
   };
-  pi.on("session_start", (_event, ctx) => { context = ctx; });
+  pi.on("session_start", (event, ctx) => {
+    context = ctx;
+    if (!setup.resume) return;
+    if (event.reason !== "startup" || ctx.sessionManager.getSessionId() !== setup.resume.sessionId) {
+      disabled = true;
+      return;
+    }
+    startupSession = setup.resume.sessionId;
+    turnSequence = setup.resume.turnHighWater;
+    startWatching(ctx);
+    scheduleWake();
+  });
   pi.on("session_shutdown", () => {
-    if (context) call(context, "shutdown");
+    if (context && active(context)) call(context, "shutdown");
     context = undefined;
     if (idleWake) clearTimeout(idleWake);
     if (watching) unwatchFile(database, wake);
   });
   pi.on("turn_start", (event, ctx) => {
     const id = event.turnIndex;
-    if (!setup.active(ctx) || id === undefined || !Number.isSafeInteger(id) || id < 0) return;
+    if (!active(ctx) || id === undefined || !Number.isSafeInteger(id) || id < 0) return;
     activeTurn = id;
     turnSequence = turnSequence === undefined ? id : turnSequence + 1;
     context = ctx;
-    if (!watching) {
-      if (ctx.cwd && ctx.agentDir) call(ctx, "ready", { worker_pid: process.pid, cwd: ctx.cwd, agent_dir: ctx.agentDir });
-      for (const id of nativeIds(ctx)) seenNative.add(id);
-      watchFile(database, { interval: 500, persistent: false }, wake);
-      watching = true;
-    }
+    startWatching(ctx);
     if (waiting && hasInput(ctx, waiting.send_id)) {
-      if (call(ctx, "applied", { send_id: waiting.send_id, turn_id: turnSequence })?.applied === true) {
-        running = { id: turnSequence, latest: id };
+      const applied = call(ctx, "applied", { send_id: waiting.send_id, turn_id: turnSequence })?.applied;
+      if (applied !== false) {
+        running = { id: turnSequence, latest: id, sendId: waiting.send_id, applied: applied === true };
         progress = new ProgressTail();
         setup.followupObserved?.();
       }
@@ -174,7 +223,7 @@ export function registerFollowup(pi: API, setup: Setup, workerCall?: WorkerCall)
     }
   });
   pi.on("turn_end", (event, ctx) => {
-    if (!setup.active(ctx) || activeTurn === undefined || activeTurn !== event.turnIndex ||
+    if (!active(ctx) || activeTurn === undefined || activeTurn !== event.turnIndex ||
         event.message?.role !== "assistant") return;
     activeTurn = undefined;
     const stop = event.message.stopReason;
@@ -191,8 +240,10 @@ export function registerFollowup(pi: API, setup: Setup, workerCall?: WorkerCall)
         .filter((part) => part.type === "text").map((part) => part.text ?? "").join("\n"));
       const failed = !["stop", "length"].includes(stop ?? "");
       if (running && running.latest === event.turnIndex) {
-        call(ctx, "settled", { turn_id: running.id, ...result, failed, progress_tail: progress });
+        pendingBoundary = { turn: running, result: { turn_id: running.id, ...result, failed, progress_tail: progress },
+          retries: 0 };
         running = undefined;
+        flushBoundary(ctx);
       }
       if (nativeTurn) {
         const nativeProgress = nativeTurn.id === runningId || runningId === undefined
@@ -216,7 +267,7 @@ export function registerFollowup(pi: API, setup: Setup, workerCall?: WorkerCall)
     }
   });
   pi.on("agent_settled", (_event, ctx) => {
-    if (!setup.active(ctx)) return;
+    if (!active(ctx)) return;
     activeTurn = undefined;
     progress = new ProgressTail();
     context = ctx;

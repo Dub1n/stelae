@@ -16,6 +16,8 @@ def deliver(ticket: Ticket, notice_id: str) -> dict[str, str | int]:
         raise Refusal("followup_notice_not_found")
     target = _target(ticket.workspace)
     with mailbox(target, read_only=True) as conn:
+        if herdr.is_local_origin(conn, ticket):
+            return {"event_attempts": 0, "relay": "local_completion_available"}
         launch = herdr.read_launch(conn, ticket)
         row = conn.execute("""SELECT finished_at, turn_id, state, output, truncated
             FROM omo_followup_notices JOIN omo_followup_turns USING (launch_token, session_id, turn_id)

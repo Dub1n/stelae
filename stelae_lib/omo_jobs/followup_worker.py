@@ -12,7 +12,9 @@ from . import followup_ledger as ledger
 from . import followup_presence as presence
 from . import herdr, progress
 from .completion import _target
+from .directories import directory_scope
 from .mailbox import Empty, Refusal, Ticket, mailbox
+from .retained_session import retained_in
 
 Identity = Annotated[str, StringConstraints(min_length=1, max_length=256)]
 Turn = Annotated[int, Field(ge=0, le=2**53 - 1)]
@@ -63,8 +65,13 @@ def handle(ticket: Ticket, stdin: BinaryIO) -> dict[str, object]:
                 or (launch.pane_id, launch.session_id) != (event.pane_id, event.session_id)):
             raise Refusal("followup_native_identity_mismatch")
         if event.action == "ready" and event.worker_pid and event.cwd and event.agent_dir:
+            retained = retained_in(conn, ticket, launch) if launch.payload is None else None
+            approved_cwd = None
+            if retained is not None and retained.scope == directory_scope(Path(event.cwd)):
+                approved_cwd = retained.scope["cwd"]
             return {"ready": presence.register(conn, launch, pid=event.worker_pid,
-                                                cwd=event.cwd, agent_dir=event.agent_dir)}
+                                                cwd=event.cwd, agent_dir=event.agent_dir,
+                                                approved_cwd=approved_cwd)}
         if event.action == "shutdown":
             presence.revoke(conn, launch)
             return {"closed": True}
@@ -93,10 +100,11 @@ def handle(ticket: Ticket, stdin: BinaryIO) -> dict[str, object]:
 def schedule_notice(ticket: Ticket, target: Path, notice: str) -> None:
     from . import notification
 
-    enabled = notification.enabled()
-    if not enabled:
-        with mailbox(target, read_only=True) as conn:
-            launch = herdr.read_launch(conn, ticket)
-        if not launch.slack_file or not launch.slack_channel:
+    with mailbox(target, read_only=True) as conn:
+        if herdr.is_local_origin(conn, ticket):
             return
+        launch = herdr.read_launch(conn, ticket)
+    enabled = notification.enabled()
+    if not enabled and (not launch.slack_file or not launch.slack_channel):
+        return
     notification.schedule(ticket, target, "deliver-followup", notice, events_enabled=enabled)

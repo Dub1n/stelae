@@ -20,6 +20,7 @@ if str(ROOT) not in sys.path:
 
 from stelae_lib.omo_jobs import mailbox as jobs
 from stelae_lib.omo_jobs.dispatch_policy import load_dispatch_policy
+from stelae_lib.omo_jobs.selector import exact_payload
 from stelae_lib.omo_jobs.wait import wait
 
 
@@ -32,7 +33,7 @@ def _job_home() -> None:
             os.environ[destination] = value
 
 
-def submit(brief: jobs.Brief) -> dict[str, object]:
+def submit(brief: jobs.Brief, *, local_origin: bool = False) -> dict[str, object]:
     policy = load_dispatch_policy()
     receipt = jobs.submit(brief)
     if policy is None or receipt["status"] != "queued":
@@ -44,6 +45,7 @@ def submit(brief: jobs.Brief) -> dict[str, object]:
         payload, fingerprint = jobs.review(brief)
         launch = launch_approved(
             policy.launch_args(brief.workspace, brief.request_id), brief, payload, fingerprint,
+            local_origin=local_origin,
         )
         return receipt | launch
     except jobs.Refusal as error:
@@ -61,7 +63,7 @@ def submit(brief: jobs.Brief) -> dict[str, object]:
         return receipt | current | {"error": error.code}
 
 
-def tool(operation: str) -> dict[str, object]:
+def tool(operation: str, *, local_origin: bool = False) -> dict[str, object]:
     raw = sys.stdin.buffer.read(32_769)
     if len(raw) > 32_768:
         raise jobs.Refusal("invalid_arguments")
@@ -74,12 +76,13 @@ def tool(operation: str) -> dict[str, object]:
         from stelae_lib.omo_jobs.followup_ledger import Followup
 
         if operation == "followup":
-            return followup.send(Followup.model_validate_json(raw))
-        return dict(followup.result(followup.FollowupResult.model_validate_json(raw)))
-    args = jobs.MODELS[operation].model_validate_json(raw)
+            return followup.send(Followup.model_validate(exact_payload(raw)))
+        return dict(followup.result(followup.FollowupResult.model_validate(exact_payload(raw))))
+    model = jobs.MODELS[operation]
+    args = model.model_validate(exact_payload(raw)) if operation in {"result", "wait"} else model.model_validate_json(raw)
     match args:
         case jobs.Brief():
-            return submit(args)
+            return submit(args, local_origin=local_origin)
         case jobs.Wait():
             response = wait(args)
         case jobs.Ticket():
@@ -105,6 +108,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--profile-workspace", help="Select an existing private OmO OAuth profile")
     parser.add_argument("--herdr-workspace", default="OmO", help="Exact Herdr workspace name; create it if absent")
     parser.add_argument("--herdr-session", help=argparse.SUPPRESS)
+    parser.add_argument("--retain-session", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--local-origin", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--no-tools", action="store_true", help="Disable tools for this locally approved job")
     parser.add_argument("--slack-token-file", type=Path, help="Owner-only file, not the token itself")
     parser.add_argument("--slack-channel", help="Channel ID for status-only completion notices")
@@ -139,6 +144,7 @@ def parse_args() -> argparse.Namespace:
         "approve": "Review and launch the approved brief in Herdr",
         "headless": "Review and run the approved brief without Herdr",
         "run": "Start a locally admitted Herdr job",
+        "resume": "Open the exact saved session in its admitted replacement Herdr pane",
         "event": "Receive a correlated event from a running approved job",
         "followup-worker": "Receive a private follow-up event from an approved job",
         "clear-stale": "Clear an exact job only after its Herdr pane is confirmed gone",
@@ -157,7 +163,7 @@ def main() -> int:
     _job_home()
     try:
         if args.operation == "tool":
-            response = tool(args.tool)
+            response = tool(args.tool, local_origin=args.local_origin)
         elif args.operation in {"followup", "followup-result"}:
             from stelae_lib.omo_jobs import followup
             from stelae_lib.omo_jobs.followup_ledger import Followup

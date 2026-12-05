@@ -25,9 +25,11 @@ def _birth(pid: int, cwd: str) -> str | None:
         return None
 
 
-def register(conn: sqlite3.Connection, launch: Launch, *, pid: int, cwd: str, agent_dir: str) -> bool:
+def register(conn: sqlite3.Connection, launch: Launch, *, pid: int, cwd: str, agent_dir: str,
+             approved_cwd: str | None = None) -> bool:
     # Only the launch-authenticated worker handler may call this.
-    if launch.payload is None or launch.payload["cwd"] != cwd or str(Path(launch.profile) / "agent") != agent_dir:
+    expected_cwd = launch.payload["cwd"] if launch.payload is not None else approved_cwd
+    if expected_cwd != cwd or str(Path(launch.profile) / "agent") != agent_dir:
         return False
     birth = _birth(pid, cwd)
     if birth is None:
@@ -54,8 +56,12 @@ def _exists(conn: sqlite3.Connection) -> bool:
 
 
 def require_live(conn: sqlite3.Connection, launch: Launch, cwd: str) -> None:
+    if not is_live(conn, launch, cwd):
+        raise Refusal("followup_session_unavailable")
+
+
+def is_live(conn: sqlite3.Connection, launch: Launch, cwd: str) -> bool:
     row = conn.execute("""SELECT pid, birth FROM omo_followup_workers
         WHERE launch_token=? AND session_id=? AND cwd=?""",
         (launch.token, launch.session_id, cwd)).fetchone() if _exists(conn) else None
-    if row is None or _birth(row[0], cwd) != row[1]:
-        raise Refusal("followup_session_unavailable")
+    return row is not None and _birth(row[0], cwd) == row[1]

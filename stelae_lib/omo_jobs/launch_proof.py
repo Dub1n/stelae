@@ -16,6 +16,7 @@ class Notification:
     state: slack.Terminal
     recipient: slack.Destination | None
     workspace: str | None
+    local_origin: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,4 +110,5 @@ def verified_completion(ticket: Ticket, target: Path) -> Notification:
         if (launch.state != state or not launch.pane_id or not launch.session_id
                 or (launch.initial_turn is None and (state != "failed" or not launch.input_id))):
             raise Refusal("glyph_launch_mismatch")
-        return Notification(state, _recipient(launch.slack_file, launch.slack_channel), _workspace_for(conn, ticket))
+        return Notification(state, _recipient(launch.slack_file, launch.slack_channel),
+                            _workspace_for(conn, ticket), herdr.is_local_origin(conn, ticket))

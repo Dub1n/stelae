@@ -330,7 +330,7 @@ def rpc_input(raw: bytes) -> dict[str, Json]:
 def _completed(ticket: Ticket, status: Terminal, target: Path) -> tuple[str, CompletionData] | None:
     data = CompletionData(request_id=ticket.request_id, state=status)
     proof = verified_completion(ticket, target)
-    if proof.state != status:
+    if proof.state != status or proof.local_origin:
         return None
     if proof.workspace is not None:
         data["workspace"] = proof.workspace

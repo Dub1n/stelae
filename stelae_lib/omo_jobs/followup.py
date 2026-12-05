@@ -13,7 +13,7 @@ from . import followup_presence as presence
 from . import herdr
 from .dispatch_policy import load_dispatch_policy
 from .followup_route import send_native, target_for, verify_native, verify_pane
-from .mailbox import Refusal, Ticket, mailbox, workspace
+from .mailbox import Refusal, Ticket, mailbox, title_in, workspace
 
 
 class FollowupResult(Ticket):
@@ -51,7 +51,14 @@ def send(request: ledger.Followup) -> dict[str, object]:
             if error.code != "followup_session_unavailable":
                 raise
     if address is None:
-        verify_pane(target)
+        try:
+            verify_pane(target)
+        except Refusal as error:
+            if error.code != "followup_session_unavailable" or not policy.reopen_closed_tabs:
+                raise
+            from .reopen import reopen
+
+            return dict(reopen(target, request, policy))
     with herdr.locked(target.mailbox), mailbox(target.mailbox) as conn:
         launch = herdr.read_launch(conn, request)
         if (launch.token, launch.session_id, launch.pane_id) != (
@@ -63,7 +70,10 @@ def send(request: ledger.Followup) -> dict[str, object]:
         reserve = (ledger.stage_boundary if request.mode == "normal"
                    else ledger.stage_control if address is None else ledger.reserve)
         send_id, state, duplicate = reserve(conn, request, launch)
+        title = title_in(conn, request.request_id)
     response = {"request_id": request.request_id, "send_id": send_id, "duplicate": duplicate}
+    if title is not None:
+        response["title"] = title
     if address is None or duplicate:
         return response | {"status": state}
     try:

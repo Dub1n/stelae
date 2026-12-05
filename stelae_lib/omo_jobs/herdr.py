@@ -20,8 +20,10 @@ from typing import Final, Literal
 
 from pydantic import BaseModel, ConfigDict
 
-from .directories import state_root
-from .mailbox import Approval, Refusal, Result, Ticket, claim_in, mailbox, result_in, workspace
+from .directories import DirectoryScope, state_root
+from .mailbox import (
+    Approval, Refusal, Result, Ticket, claim_in, mailbox, result_in, title_in, workspace,
+)
 
 SCRIPT: Final = Path(__file__).resolve().parents[2] / "scripts" / "omo_jobs.py"
 LINUX_PATH: Final = "/usr/local/bin:/usr/bin:/bin"
@@ -52,6 +54,7 @@ class Launch(BaseModel):
     input_id: str | None
     initial_turn: int | None
     no_tools: bool
+    title: str | None = None
 
 
 def linux_binary(name: str) -> str:
@@ -158,6 +161,7 @@ class Dispatch:
     slack_file: str | None
     slack_channel: str | None
     no_tools: bool
+    local_origin: bool = False
 
 
 def dispatch(target: Path, approved: Dispatch, command: str) -> None:
@@ -166,7 +170,7 @@ def dispatch(target: Path, approved: Dispatch, command: str) -> None:
     route = approved.route
     route.validate()
     token = secrets.token_hex(24)
-    label = f"omo-{request_id}-{token[:12]}"
+    label = tab_label(request_id, token, approved.payload.get("title"))
     # A named sender must not trigger shell startup in project-controlled content.
     # The pane process enters the approved directory itself after verifying its identity.
     shell_cwd = approved.payload["cwd"] if route.session_name is None else str(approved.profile / "workspace")
@@ -208,20 +212,36 @@ def _claim_launch(target: Path, approved: Dispatch, token: str) -> None:
              str(approved.profile), approved.slack_file, approved.slack_channel,
              json.dumps(approved.payload), approved.no_tools),
         )
+        if approved.local_origin:
+            conn.execute("CREATE TABLE IF NOT EXISTS omo_local_launches (request_id TEXT PRIMARY KEY)")
+            conn.execute("INSERT INTO omo_local_launches VALUES (?)", (approved.ticket.request_id,))
+
+
+def is_local_origin(conn: sqlite3.Connection, ticket: Ticket) -> bool:
+    exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='omo_local_launches'").fetchone()
+    return exists is not None and conn.execute(
+        "SELECT 1 FROM omo_local_launches WHERE request_id=?", (ticket.request_id,),
+    ).fetchone() is not None
 
 
 def _create_pane(route: Route, workspace_id: str, label: str, cwd: str) -> Pane:
     created = _query(route, "tab", "create", "--workspace", workspace_id, "--cwd", cwd,
                      "--label", label, "--no-focus")
     tab_id, pane_id = created["tab"]["tab_id"], created["root_pane"]["pane_id"]
-    tabs = [t["tab_id"] for t in _query(route, "tab", "list", "--workspace", workspace_id)["tabs"]
-            if t["label"] == label]
-    panes = [p["pane_id"] for p in _query(route, "pane", "list", "--workspace", workspace_id)["panes"]
-             if p["tab_id"] == tab_id]
+    tabs = [t for t in _query(route, "tab", "list", "--workspace", workspace_id)["tabs"]
+            if t.get("tab_id") == tab_id]
+    panes = [p.get("pane_id") for p in _query(route, "pane", "list", "--workspace", workspace_id)["panes"]
+             if p.get("tab_id") == tab_id]
     if (not isinstance(tab_id, str) or not tab_id or not isinstance(pane_id, str) or not pane_id
-            or tabs != [tab_id] or panes != [pane_id]):
+            or len(tabs) != 1 or tabs[0].get("label") != label
+            or panes != [pane_id]):
         raise Refusal("herdr_identity_mismatch_do_not_redispatch")
     return Pane(workspace_id, tab_id, pane_id)
+
+
+def tab_label(request_id: str, token: str, title: str | None) -> str:
+    """Return the exact user title or the launch's stable generated label."""
+    return title if title is not None else f"omo-{request_id}-{token[:12]}"
 
 
 def read_launch(conn: sqlite3.Connection, ticket: Ticket) -> Launch:
@@ -232,7 +252,10 @@ def read_launch(conn: sqlite3.Connection, ticket: Ticket) -> Launch:
         raise Refusal("herdr_approval_required")
     values = dict(row)
     payload = values["payload"]
-    return Launch.model_validate({**values, "payload": None if payload is None else json.loads(payload)})
+    return Launch.model_validate({
+        **values, "payload": None if payload is None else json.loads(payload),
+        "title": title_in(conn, ticket.request_id),
+    })
 
 
 def start(target: Path, ticket: Ticket, profile: Path) -> Launch:
@@ -287,7 +310,10 @@ def clear_stale(ticket: Ticket) -> Result:
             raise Refusal("runtime_state_unknown") from None
         _confirm_pane_gone(launch)
         _clear_in(conn, ticket)
-        return Result(status="cleared", request_id=ticket.request_id)
+        response = Result(status="cleared", request_id=ticket.request_id)
+        if "title" in current:
+            response["title"] = current["title"]
+        return response
 
 
 def record_worker_exit(target: Path, ticket: Ticket, admitted: Launch) -> None:
@@ -309,7 +335,7 @@ def _clear_in(conn: sqlite3.Connection, ticket: Ticket) -> None:
 
 
 @contextmanager
-def approved_directory(payload: Approval) -> Iterator[int]:
+def approved_directory(payload: DirectoryScope) -> Iterator[int]:
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     try:
         fd = os.open(payload["cwd"], flags)

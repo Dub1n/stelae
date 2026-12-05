@@ -24,6 +24,7 @@ class DispatchPolicy(BaseModel):
     herdr_session: _NAME
     herdr_workspace: _NAME = "OmO"
     profile_workspace: _SELECTION
+    reopen_closed_tabs: bool = False
     slack_token_file: _SELECTION | None = None
     slack_channel: Annotated[str, StringConstraints(pattern=r"^[CG][A-Z0-9]{8,}$")] | None = None
 
@@ -40,6 +41,7 @@ class DispatchPolicy(BaseModel):
             operation="approve", workspace=selection, request_id=request_id,
             profile_workspace=self.profile_workspace,
             herdr_workspace=self.herdr_workspace, herdr_session=self.herdr_session,
+            retain_session=self.reopen_closed_tabs,
             slack_token_file=Path(self.slack_token_file) if self.slack_token_file else None,
             slack_channel=self.slack_channel, no_tools=False,
         )
