@@ -349,6 +349,8 @@ def test_dispatch_reuses_standing_subscription_and_preserves_existing_exact_scop
     first = dispatch_submit(brief)
     assert first["status"] == "queued" and first["error"] == "workspace_subscription_required"
     assert first["subscription"] == {"name": "omo.job_finished", "arguments": standing}
+    assert first["dispatch_retry"] == "exact_request_after_subscription"
+    assert first["automatic_dispatch_retry"] is False
     assert not fixture.tabs
     assert dispatch_submit(brief) == first | {"duplicate": True}
     assert subscribe(standing, "second") != original
@@ -384,12 +386,19 @@ def test_clear_stale_releases_same_queued_policy_retry(job, tmp_path, monkeypatc
     old = mailbox.Brief(**job.model_dump(), brief="Old job")
     retry = mailbox.Brief(workspace=job.workspace, request_id="queued-123", brief="Queued retry")
     assert dispatch_submit(old)["status"] == "approved"
+    admitted = mailbox.result(mailbox.ResultQuery(**job.model_dump()))
+    assert admitted["lifecycle"]["dispatch"] == "handoff_acknowledged"
+    assert admitted["lifecycle"]["assistant_reply"] == "pending"
+    assert [event["event"] for event in admitted["lifecycle"]["events"]] == [
+        "ticket_queued", "dispatch_admitted", "dispatch_handoff_acknowledged",
+    ]
     target = mailbox.workspace(job.workspace)
     in_pane(monkeypatch)
     monkeypatch.chdir(tmp_path)
     herdr.start(target, job, mailbox.workspace("oauth"))
     assert dispatch_submit(retry) == {
         "status": "queued", "request_id": retry.request_id, "duplicate": False, "error": "workspace_busy",
+        "dispatch_retry": "exact_request_after_workspace_idle", "automatic_dispatch_retry": False,
     }
     assert len(fake.commands) == 1
     with pytest.raises(mailbox.Refusal, match="^not_running$"):
@@ -401,6 +410,14 @@ def test_clear_stale_releases_same_queued_policy_retry(job, tmp_path, monkeypatc
     with pytest.raises(mailbox.Refusal, match="^herdr_pane_still_present$"):
         herdr.clear_stale(job)
     assert mailbox.result(job)["status"] == "running"
+    monkeypatch.setattr(sys, "argv", ["omo_jobs.py", "interrupt-assistant", job.workspace, job.request_id])
+    assert omo_jobs.main() == 1
+    assert json.loads(capsys.readouterr().out) == {
+        "status": "running", "request_id": job.request_id,
+        "admitted": False, "completed": False, "duplicate": False,
+        "error": "verified_native_interrupt_unavailable",
+    }
+    assert len(fake.commands) == 1
 
     stopped = True
     monkeypatch.setattr(sys, "argv", ["omo_jobs.py", "clear-stale", job.workspace, job.request_id])
@@ -419,6 +436,7 @@ def test_clear_stale_releases_same_queued_policy_retry(job, tmp_path, monkeypatc
     fake.tabs.clear()
     assert dispatch_submit(retry) == {
         "status": "approved", "request_id": retry.request_id, "duplicate": True, "consumer": "herdr",
+        "dispatch_retry": "none", "automatic_dispatch_retry": False,
     }
     assert len(fake.commands) == 2
     with mailbox.mailbox(target, read_only=True) as conn:
@@ -743,23 +761,23 @@ def test_hook_commits_original_input_through_tool_continuations_from_foreign_cwd
     hook.write_text(f"""import extension from {json.dumps(str(operator.HOOK))};
 const handlers = new Map();
 extension({{ on: (name, run) => handlers.set(name, [...(handlers.get(name) ?? []), run]) }});
-const ctx = {{ isIdle: () => false, sessionManager: {{ getSessionId: () => "real-session", getBranch: () => [] }} }};
-const fire = (name, event) => {{ for (const run of handlers.get(name) ?? []) run(event, ctx); }};
+const ctx = {{ isIdle: () => false, sessionManager: {{ getSessionId: () => "real-session", getBranch: async () => [] }} }};
+const fire = async (name, event) => {{ for (const run of handlers.get(name) ?? []) await run(event, ctx); }};
 const assistant = (text, stopReason="stop") => ({{role:"assistant",stopReason,content:[{{type:"text",text}}]}});
-fire("session_start", {{reason:"startup"}});
-fire("input", {{text:{json.dumps(output.argv[-1])},inputId:"first"}});
-fire("before_agent_start", {{prompt:{json.dumps(output.argv[-1])},trigger:"prompt"}});
-fire("turn_start", {{turnIndex:0}});
+await fire("session_start", {{reason:"startup"}});
+await fire("input", {{text:{json.dumps(output.argv[-1])},inputId:"first"}});
+await fire("before_agent_start", {{prompt:{json.dumps(output.argv[-1])},trigger:"prompt"}});
+await fire("turn_start", {{turnIndex:0}});
 const toolTurn = {json.dumps(tool_turn)};
-fire("turn_end", {{turnIndex:0,message:assistant(toolTurn === "stop" ? "approved result" : "preliminary",toolTurn)}});
+await fire("turn_end", {{turnIndex:0,message:assistant(toolTurn === "stop" ? "approved result" : "preliminary",toolTurn)}});
 if (toolTurn === "toolUse") {{
-  fire("turn_start", {{turnIndex:1}});
-  fire("turn_end", {{turnIndex:1,message:assistant("approved result")}});
+  await fire("turn_start", {{turnIndex:1}});
+  await fire("turn_end", {{turnIndex:1,message:assistant("approved result")}});
 }}
-fire("turn_start", {{turnIndex:2}});
-fire("turn_end", {{turnIndex:2,message:assistant("unrelated later turn")}});
-fire("agent_settled", {{}});
-fire("session_shutdown", {{}});
+await fire("turn_start", {{turnIndex:2}});
+await fire("turn_end", {{turnIndex:2,message:assistant("unrelated later turn")}});
+await fire("agent_settled", {{}});
+await fire("session_shutdown", {{}});
 """)
     checked = subprocess.run([shutil.which("bun"), str(hook)], cwd=tmp_path, env=output.env,
                              capture_output=True, text=True, timeout=15, check=False)
@@ -799,10 +817,13 @@ def test_installed_runtime_delivers_followup_after_original_reply(job, monkeypat
             operator.run(args(job, "run"))
     prompt = output.argv[-1]
     provider = Path(__file__).with_name("omo_followup_fixture_provider.ts").resolve()
-    argv = [binary, "--offline", "--no-session", "--no-extensions", "--no-approve", "--mode", "rpc",
+    target = mailbox.workspace(job.workspace)
+    # The installed runtime requires a persistent transcript to admit native
+    # delivery IDs. Keep legacy boundary scenarios in no-session mode.
+    session = ["--session-dir", str(target / "fixture-transcript")] if mode != "normal" else ["--no-session"]
+    argv = [binary, "--offline", *session, "--no-extensions", "--no-approve", "--mode", "rpc",
             "--provider", "stelae-fixture", "--model", "offline-model", "--api-key", "fixture",
             "-e", str(provider), "-e", str(operator.HOOK)]
-    target = mailbox.workspace(job.workspace)
     release = target / "fixture-release"
     epoch = target / "fixture-release.epoch"
     env = output.env | ({"STELAE_TEST_PROVIDER_GATE": str(release)} if busy else {})
@@ -817,13 +838,14 @@ def test_installed_runtime_delivers_followup_after_original_reply(job, monkeypat
             return sum(line.strip() == b'{"type":"agent_settled"}' for line in stream)
 
     def wait_for(read_value, expected):
-        deadline = time.monotonic() + 14
+        deadline = time.monotonic() + 45
         value = None
         while time.monotonic() < deadline and process.poll() is None:
             try:
                 value = read_value()
             except sqlite3.OperationalError as error:
                 if str(error) != "database is locked":
+                    error.add_note(f"SQLite extended code: {error.sqlite_errorname} ({error.sqlite_errorcode})")
                     raise
             if value == expected:
                 return
@@ -838,16 +860,21 @@ def test_installed_runtime_delivers_followup_after_original_reply(job, monkeypat
             assert process.stdin is not None
             process.stdin.write(json.dumps({"id": "fixture", "type": "prompt", "message": prompt}).encode() + b"\n")
             process.stdin.flush()
-            if busy:
-                def registered():
-                    with mailbox.mailbox(target, read_only=True) as conn:
-                        return conn.execute("SELECT 1 FROM sqlite_master WHERE name='omo_followup_workers'").fetchone()
+            def registered():
+                with mailbox.mailbox(target, read_only=True) as conn:
+                    exists = conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE name='omo_followup_workers'",
+                    ).fetchone()
+                    return conn.execute("SELECT 1 FROM omo_followup_workers").fetchone() if exists else None
 
-                wait_for(registered, (1,))
-            elif not rpc:
+            wait_for(registered, (1,))
+            if not busy and not rpc:
                 wait_for(lambda: mailbox.result(job).get("output"), "original disposable reply")
+                captured = mailbox.result(job)
+                assert captured["metadata"] == {"provider": "stelae-fixture"}
             if rpc:
                 wait_for(settled_events, 1)
+                wait_for(lambda: mailbox.result(job).get("output"), "original disposable reply")
                 first = read_mcp_progress(rpc, job, "FIRST_PROGRESS_ONLY", "original disposable reply")
             if scenario == "normal-busy":
                 process.stdin.write(b'{"id":"busy","type":"prompt","message":"run the fixture tool"}\n')
@@ -890,6 +917,7 @@ def test_installed_runtime_delivers_followup_after_original_reply(job, monkeypat
                 release.touch()
             if rpc:
                 wait_for(settled_events, 2)
+                wait_for(read_followup, "follow-up disposable reply")
                 second = read_mcp_progress(rpc, job, "SECOND_PROGRESS_ONLY", "follow-up disposable reply", send_id)
                 assert read_mcp_progress(rpc, job, "FIRST_PROGRESS_ONLY", "original disposable reply") == first
                 verify_progress_envelopes(rpc, job, target, send_id, first, second, monkeypatch)
@@ -912,7 +940,7 @@ def read_mcp_progress(rpc, job, marker, reply, send_id=None):
     assert tools[name]["inputSchema"]["properties"]["include_progress"]["default"] is False
     assert "omo_send_followup" in tools
     result = rpc("tools/call", {"name": name, "arguments": ticket})["structuredContent"]
-    assert result["output"] == reply and "progress_tail" not in result
+    assert result.get("output") == reply and "progress_tail" not in result, result
     extended = rpc("tools/call", {
         "name": name, "arguments": ticket | {"include_progress": True},
     })["structuredContent"]

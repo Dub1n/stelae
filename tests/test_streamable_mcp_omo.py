@@ -31,7 +31,8 @@ from stelae_lib.streamable_omo import (
 from stelae_lib.config_overlays import config_home
 
 ROOT = Path(__file__).resolve().parents[1]
-BRIDGE_TOOLS = {"omo_subscribe_completion", "omo_next_completion"}
+BRIDGE_TOOLS = {"omo_subscribe_completion", "omo_next_completion",
+                "omo_cancel_queued", "omo_interrupt_assistant"}
 
 
 @contextmanager
@@ -217,11 +218,15 @@ async def test_stdio_routes_installed_send_locally_and_subscribes_via_proxy(
                 "status": "queued",
                 "duplicate": False,
                 "request_id": ticket["request_id"],
+                "dispatch_retry": "owner_approval_required",
+                "automatic_dispatch_retry": False,
             }
             assert list((job_home / "state").rglob("mailbox.sqlite"))
             assert not list(state.rglob("mailbox.sqlite"))
             lookup = await session.call_tool("omo_get_result", ticket)
-            assert lookup.structuredContent == {"status": "queued", "request_id": ticket["request_id"]}
+            assert lookup.structuredContent["status"] == "queued"
+            assert lookup.structuredContent["request_id"] == ticket["request_id"]
+            assert lookup.structuredContent["lifecycle"]["events"][0]["event"] == "ticket_queued"
 
             subscribed = await session.call_tool(
                 "omo_subscribe_completion", ticket
@@ -229,6 +234,8 @@ async def test_stdio_routes_installed_send_locally_and_subscribes_via_proxy(
             assert subscribed.structuredContent == {
                 "subscribed": True,
                 "duplicate": False,
+                "completion_delivery": "poll_same_stdio_session",
+                "automatic_dispatch_retry": False,
                 **ticket,
             }
             receipt = await session.call_tool(
@@ -251,8 +258,25 @@ async def test_stdio_routes_installed_send_locally_and_subscribes_via_proxy(
                 "timed_out": True,
                 "pending_count": 2,
             }
+            denied = await session.call_tool("omo_cancel_queued", ticket)
+            assert denied.structuredContent["error"] == "local_ticket_controls_disabled"
+            policy = job_home / "omo-dispatch.json"
+            policy.write_text(json.dumps({
+                "profile_workspace": "unused", "herdr_session": "unused",
+                "allow_local_ticket_controls": True,
+            }))
+            policy.chmod(0o600)
+            cancelled = await session.call_tool("omo_cancel_queued", ticket)
+            assert cancelled.structuredContent == {
+                "status": "cancelled", "request_id": ticket["request_id"],
+                "admitted": True, "completed": True, "duplicate": False,
+            }
+            duplicate = await session.call_tool("omo_cancel_queued", ticket)
+            assert duplicate.structuredContent == cancelled.structuredContent | {"duplicate": True}
+            terminal = await session.call_tool("omo_next_completion", {"timeout_seconds": 0})
+            assert terminal.structuredContent["status"] == "cancelled"
         assert sorted(calls) == sorted(
-            ["omo_get_result", "omo_get_result", "omo_get_result", "omo_get_followup_result"]
+            ["omo_get_result"] * 4 + ["omo_get_followup_result"] * 2
         )
 
 

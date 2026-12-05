@@ -2,5 +2,6 @@
   "herdr_session": "default",
   "herdr_workspace": "OmO",
   "profile_workspace": "~/work/example",
-  "reopen_closed_tabs": false
+  "reopen_closed_tabs": false,
+  "allow_local_ticket_controls": false
 }

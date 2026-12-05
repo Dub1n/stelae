@@ -5,14 +5,16 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-from typing import Annotated, Literal, NotRequired, TypedDict
+from dataclasses import dataclass
+from typing import Annotated, Literal
 from uuid import uuid4
 
 from pydantic import Field, StringConstraints, model_validator
 
-from . import progress
+from . import metadata, progress
+from .followup_receipt import FollowupReceipt as FollowupReceipt, receipt as receipt
 from .herdr import Launch
-from .mailbox import RESULT_BYTES, BriefText, Refusal, Ticket, title_in
+from .mailbox import RESULT_BYTES, BriefText, Refusal, Ticket
 from .wait import visible
 
 
@@ -29,15 +31,10 @@ class Followup(Ticket):
         return self
 
 
-class FollowupReceipt(progress.WithProgress):
+@dataclass(frozen=True, slots=True)
+class SendEvidence:
     send_id: str
-    status: str
-    request_id: NotRequired[str]
-    title: NotRequired[str]
-    turn_id: NotRequired[int]
-    output: NotRequired[str]
-    truncated: NotRequired[bool]
-    native_delivery_id: NotRequired[str]
+    capture: metadata.Capture
 
 
 def _schema(conn: sqlite3.Connection) -> None:
@@ -75,7 +72,8 @@ def record_admission(conn: sqlite3.Connection, send_id: str, admission: dict[str
 
 def settle_native(conn: sqlite3.Connection, ticket: Ticket, launch: Launch, delivery_id: str,
                   turn_id: int, text: str, *, failed: bool, clipped: bool,
-                  progress_tail: progress.Capture | None = None) -> tuple[bool, bool]:
+                  progress_tail: progress.Capture | None = None,
+                  execution_metadata: metadata.Capture | None = None) -> tuple[bool, bool]:
     """Return whether the receipt matched and whether a new turn was committed."""
     present = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE name='omo_followup_native' AND type='table'",
@@ -91,15 +89,20 @@ def settle_native(conn: sqlite3.Connection, ticket: Ticket, launch: Launch, deli
     send_id, state, previous_turn = row
     if state in {"complete", "failed"}:
         return previous_turn == turn_id, False
-    existing = conn.execute("""SELECT state FROM omo_followup_turns
+    existing = conn.execute("""SELECT state, output, truncated FROM omo_followup_turns
         WHERE launch_token=? AND session_id=? AND turn_id=?""",
         (launch.token, launch.session_id, turn_id)).fetchone()
     if existing is not None:
-        conn.execute("""UPDATE omo_followup_sends SET state=?, turn_id=?
-            WHERE send_id=? AND state IN ('queued', 'admitted')""", (existing[0], turn_id, send_id))
+        changed = conn.execute("""UPDATE omo_followup_sends SET state=?, turn_id=?
+            WHERE send_id=? AND state IN ('queued', 'admitted')""", (existing[0], turn_id, send_id)).rowcount
+        if changed and execution_metadata is not None and not failed:
+            output, truncated = visible(text, RESULT_BYTES)
+            if tuple(existing) == ("complete", output.strip(), truncated or clipped):
+                metadata.save(conn, ticket.request_id, execution_metadata, send_id=send_id)
         return True, False
     committed = applied(conn, ticket, launch, send_id, turn_id) and settle(
         conn, ticket, launch, turn_id, text, failed=failed, clipped=clipped, progress_tail=progress_tail,
+        evidence=SendEvidence(send_id, execution_metadata) if execution_metadata is not None else None,
     )
     return committed, committed
 
@@ -143,34 +146,6 @@ def retry_receipt(conn: sqlite3.Connection, request: Followup) -> FollowupReceip
     return receipt(conn, request, row[0])
 
 
-def receipt(conn: sqlite3.Connection, ticket: Ticket, send_id: str, *, include_progress: bool = False) -> FollowupReceipt:
-    exists = conn.execute("SELECT 1 FROM sqlite_master WHERE name='omo_followup_sends' AND type='table'").fetchone()
-    if exists is None:
-        raise Refusal("followup_not_found")
-    row = conn.execute("""SELECT sends.state, sends.turn_id, turns.output, turns.truncated, native.delivery_id
-        FROM omo_followup_sends AS sends LEFT JOIN omo_followup_turns AS turns USING (launch_token, session_id, turn_id)
-        LEFT JOIN omo_followup_native AS native USING (send_id)
-        WHERE sends.request_id=? AND sends.send_id=?""", (ticket.request_id, send_id)).fetchone()
-    if row is None:
-        raise Refusal("followup_not_found")
-    status, turn_id, output, truncated, native_id = row
-    result = FollowupReceipt(send_id=send_id, status=status)
-    if (title := title_in(conn, ticket.request_id)) is not None:
-        result["title"] = title
-        result["request_id"] = ticket.request_id
-    if turn_id is not None:
-        result["turn_id"] = turn_id
-    if output is not None:
-        result["output"] = output
-    if truncated is not None:
-        result["truncated"] = bool(truncated)
-    if native_id is not None:
-        result["native_delivery_id"] = native_id
-    if include_progress and turn_id is not None and status in {"complete", "failed"}:
-        result.update(progress.load(conn, ticket.request_id, turn_id))
-    return result
-
-
 def applied(conn: sqlite3.Connection, ticket: Ticket, launch: Launch, send_id: str, turn_id: int) -> bool:
     """Bind only on a receiver-confirmed application, not on transport admission."""
     if (launch.state not in {"started", "complete", "failed"} or launch.initial_turn is None
@@ -189,20 +164,23 @@ def applied(conn: sqlite3.Connection, ticket: Ticket, launch: Launch, send_id: s
 
 
 def settle(conn: sqlite3.Connection, ticket: Ticket, launch: Launch, turn_id: int, text: str,
-           *, failed: bool = False, clipped: bool = False, progress_tail: progress.Capture | None = None) -> bool:
+           *, failed: bool = False, clipped: bool = False, progress_tail: progress.Capture | None = None,
+           evidence: SendEvidence | None = None) -> bool:
     """Commit one result per observed turn, even if it applied several sends."""
     _schema(conn)
     identity = (launch.token, launch.session_id, turn_id)
     output, truncated = visible(text, RESULT_BYTES)
     state = "failed" if failed or not output.strip() else "complete"
     updated = conn.execute("""UPDATE omo_followup_sends SET state=?
-        WHERE launch_token=? AND session_id=? AND turn_id=? AND request_id=? AND state='applied'""",
-        (state, *identity, ticket.request_id)).rowcount
+        WHERE launch_token=? AND session_id=? AND turn_id=? AND request_id=? AND state='applied'
+        RETURNING send_id""", (state, *identity, ticket.request_id)).fetchall()
     if not updated:
         return False
     conn.execute("INSERT INTO omo_followup_turns VALUES (?,?,?,?,?,?)",
                  (*identity, state, output.strip() if state == "complete" else None, truncated or clipped))
     progress.save(conn, ticket.request_id, turn_id, progress_tail)
+    if state == "complete" and evidence is not None and any(row[0] == evidence.send_id for row in updated):
+        metadata.save(conn, ticket.request_id, evidence.capture, send_id=evidence.send_id)
     conn.execute("""INSERT INTO omo_followup_notices
         (notice_id, request_id, launch_token, session_id, turn_id) VALUES (?,?,?,?,?)""",
         (notice_id(launch, turn_id), ticket.request_id, *identity))

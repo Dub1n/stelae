@@ -10,11 +10,12 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Final, TypedDict
 
+from .lifecycle import snapshot
 from .mailbox import MAX_BYTES, Refusal, Result, Ticket, Wait, mailbox, result_in, workspace
 
 BUFFER_COUNT: Final = 32
 MESSAGE_BYTES: Final = 1024
-STOP: Final = frozenset({"complete", "failed", "cleared", "blocker", "needs_input"})
+STOP: Final = frozenset({"complete", "failed", "cancelled", "cleared", "blocker", "needs_input"})
 _SECRETS = re.compile(
     r"(?is)(?:-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)|"
     r"bearer\s+\S+|(?:sk-|ghp_|github_pat_|xox[baprs]-|whsec_)[\w/+=.-]+|"
@@ -86,6 +87,7 @@ def _page(ticket: Wait, target: Path, key: str, timeout: float) -> Snapshot:
         after = int(number)
     with mailbox(target, read_only=True, timeout=timeout) as conn:
         response = result_in(conn, ticket)
+        response["lifecycle"] = snapshot(conn, ticket.request_id)
         exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'").fetchone()
         records = conn.execute(
             "SELECT seq,kind,text,truncated,source FROM messages WHERE request_id=? ORDER BY seq DESC LIMIT ?",

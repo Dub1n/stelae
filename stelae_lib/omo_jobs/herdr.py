@@ -191,6 +191,10 @@ def dispatch(target: Path, approved: Dispatch, command: str) -> None:
         result = _call(route, "pane", "run", pane.pane_id, command)
         if result.returncode:
             raise Refusal("herdr_command_not_acknowledged_do_not_redispatch")
+        from .lifecycle import handoff_in
+
+        with mailbox(target) as conn:
+            handoff_in(conn, request_id)
 
 
 def _claim_launch(target: Path, approved: Dispatch, token: str) -> None:

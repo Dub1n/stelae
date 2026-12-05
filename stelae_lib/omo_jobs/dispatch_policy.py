@@ -25,6 +25,7 @@ class DispatchPolicy(BaseModel):
     herdr_workspace: _NAME = "OmO"
     profile_workspace: _SELECTION
     reopen_closed_tabs: bool = False
+    allow_local_ticket_controls: bool = False
     slack_token_file: _SELECTION | None = None
     slack_channel: Annotated[str, StringConstraints(pattern=r"^[CG][A-Z0-9]{8,}$")] | None = None
 

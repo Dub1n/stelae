@@ -6,8 +6,10 @@ from mcp import types
 from pydantic import JsonValue
 
 from stelae_lib.streamable_omo import (
+    CANCEL_TOOL,
     FOLLOWUP_RESULT_TOOL,
     JOB_RESULT_TOOL,
+    INTERRUPT_TOOL,
     NEXT_TOOL,
     SEND_TOOL,
     SUBSCRIBE_TOOL,
@@ -69,12 +71,10 @@ class LocalOmoBridge:
         self._result_prefix = prefix
         names = {tool.name for tool in tools}
         local_names: set[str] = set()
-        if SUBSCRIBE_TOOL not in names:
-            tools.append(_local_tool(SUBSCRIBE_TOOL))
-            local_names.add(SUBSCRIBE_TOOL)
-        if NEXT_TOOL not in names:
-            tools.append(_local_tool(NEXT_TOOL))
-            local_names.add(NEXT_TOOL)
+        for name in (SUBSCRIBE_TOOL, NEXT_TOOL, CANCEL_TOOL, INTERRUPT_TOOL):
+            if name not in names:
+                tools.append(_local_tool(name))
+                local_names.add(name)
         self._local_names = frozenset(local_names)
         return tools
 
@@ -89,6 +89,11 @@ class LocalOmoBridge:
             return None
         if name == self._send_name:
             return await send_local(arguments)
+        if name in self._local_names:
+            if name == CANCEL_TOOL:
+                return await send_local(arguments, operation="cancel-queued")
+            if name == INTERRUPT_TOOL:
+                return await send_local(arguments, operation="interrupt-assistant")
         if name == SUBSCRIBE_TOOL and name in self._local_names:
             try:
                 request = SubscriptionInput.model_validate(arguments)
@@ -142,7 +147,7 @@ def _matches_native_send(
 
 
 def _local_tool(name: str) -> types.Tool:
-    if name == SUBSCRIBE_TOOL:
+    if name in {SUBSCRIBE_TOOL, CANCEL_TOOL, INTERRUPT_TOOL}:
         schema = {
             "type": "object",
             "properties": {
@@ -151,15 +156,27 @@ def _local_tool(name: str) -> types.Tool:
                     "type": "string",
                     "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{7,63}$",
                 },
-                "send_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
             },
             "required": ["workspace", "request_id"],
             "additionalProperties": False,
         }
-        description = (
-            "Subscribe locally to one exact OmO job completion, optionally for a "
-            "follow-up send ID. Use omo_next_completion to receive its result."
-        )
+        if name == SUBSCRIBE_TOOL:
+            schema["properties"]["send_id"] = {"type": "string", "pattern": "^[0-9a-f]{32}$"}
+            description = (
+                "Local stdio only. Subscribe to one exact OmO completion, optionally for a "
+                "follow-up send ID. Use omo_next_completion on this connection. "
+                "Does not approve, dispatch, or retry the ticket."
+            )
+        elif name == CANCEL_TOOL:
+            description = (
+                "Local stdio only, with owner opt-in. Cancel a queued OmO ticket by exact "
+                "workspace and request ID. Does not stop running work or delete artifacts."
+            )
+        else:
+            description = (
+                "Local stdio only, with owner opt-in. Request assistant interruption for an exact "
+                "OmO ticket. Refuses if the native active turn cannot be targeted safely; never closes a pane."
+            )
     else:
         schema = {
             "type": "object",
@@ -178,4 +195,7 @@ def _local_tool(name: str) -> types.Tool:
             "return its bounded, redacted result receipt. A zero timeout performs "
             "one result snapshot bounded to two seconds."
         )
-    return types.Tool(name=name, description=description, inputSchema=schema)
+    annotations = None
+    if name in {CANCEL_TOOL, INTERRUPT_TOOL}:
+        annotations = types.ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True)
+    return types.Tool(name=name, description=description, inputSchema=schema, annotations=annotations)

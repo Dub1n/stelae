@@ -14,6 +14,7 @@ from . import herdr, progress
 from .completion import _target
 from .directories import directory_scope
 from .mailbox import Empty, Refusal, Ticket, mailbox
+from .metadata import OptionalCapture
 from .retained_session import retained_in
 
 Identity = Annotated[str, StringConstraints(min_length=1, max_length=256)]
@@ -33,6 +34,7 @@ class WorkerEvent(Empty):
     failed: bool = False
     clipped: bool = False
     progress_tail: progress.Capture | None = None
+    metadata: OptionalCapture = None
     worker_pid: Annotated[int, Field(gt=1, le=2**31 - 1)] | None = None
     cwd: Annotated[str, StringConstraints(min_length=1, max_length=4096)] | None = None
     agent_dir: Annotated[str, StringConstraints(min_length=1, max_length=4096)] | None = None
@@ -40,14 +42,16 @@ class WorkerEvent(Empty):
 
     @model_validator(mode="after")
     def action_fields(self) -> WorkerEvent:
-        if ((self.send_id is not None) != (self.action in {"applied", "control_outcome"})
+        if ((self.action != "settled"
+             and (self.send_id is not None) != (self.action in {"applied", "control_outcome"}))
                 or (self.status is not None) != (self.action == "control_outcome")
                 or (self.delivery_id is not None) != (self.action == "native_settled")
                 or (self.turn_id is not None) != (self.action in {"applied", "settled", "native_settled"})
                 or any((value is not None) != (self.action == "ready")
                        for value in (self.worker_pid, self.cwd, self.agent_dir))
                 or (self.action not in {"settled", "native_settled"}
-                    and (self.text or self.failed or self.clipped or self.progress_tail is not None))):
+                    and (self.text or self.failed or self.clipped or self.progress_tail is not None
+                         or self.metadata is not None))):
             raise ValueError("fields do not match worker action")
         return self
 
@@ -87,10 +91,14 @@ def handle(ticket: Ticket, stdin: BinaryIO) -> dict[str, object]:
         if event.action == "native_settled" and event.delivery_id is not None:
             committed, new_notice = ledger.settle_native(conn, ticket, launch, event.delivery_id, event.turn_id,
                                                          event.text, failed=event.failed, clipped=event.clipped,
-                                                         progress_tail=event.progress_tail)
+                                                         progress_tail=event.progress_tail,
+                                                         execution_metadata=event.metadata)
         else:
+            evidence = (ledger.SendEvidence(event.send_id, event.metadata)
+                        if event.send_id is not None and event.metadata is not None else None)
             committed = ledger.settle(conn, ticket, launch, event.turn_id, event.text,
-                                      failed=event.failed, clipped=event.clipped, progress_tail=event.progress_tail)
+                                      failed=event.failed, clipped=event.clipped, progress_tail=event.progress_tail,
+                                      evidence=evidence)
             new_notice = committed
     if new_notice:
         schedule_notice(ticket, target, notice)

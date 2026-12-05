@@ -33,6 +33,8 @@ ROOT: Final = Path(__file__).resolve().parents[1]
 SEND_TOOL: Final = "omo_send_brief"
 SUBSCRIBE_TOOL: Final = "omo_subscribe_completion"
 NEXT_TOOL: Final = "omo_next_completion"
+CANCEL_TOOL: Final = "omo_cancel_queued"
+INTERRUPT_TOOL: Final = "omo_interrupt_assistant"
 JOB_RESULT_TOOL: Final = "omo_get_result"
 FOLLOWUP_RESULT_TOOL: Final = "omo_get_followup_result"
 MAX_SUBSCRIPTIONS: Final = 32
@@ -45,7 +47,7 @@ TRANSIENT_RESULT_ERRORS: Final = frozenset(
     {"unknown_request", "unknown_workspace", "followup_not_found"}
 )
 TERMINAL_NONCOMPLETIONS: Final = frozenset(
-    {"cleared", "expired", "not_confirmed", "refused"}
+    {"cancelled", "cleared", "expired", "not_confirmed", "refused"}
 )
 
 
@@ -102,12 +104,18 @@ class SubscriptionQueue:
 
     def subscribe(self, request: SubscriptionInput) -> dict[str, JsonValue]:
         key = (request.workspace, request.request_id, request.send_id)
+        receipt: dict[str, JsonValue] = {
+            "subscribed": True,
+            "completion_delivery": "poll_same_stdio_session",
+            "automatic_dispatch_retry": False,
+            **_receipt_fields(request),
+        }
         if key in self._entries:
-            return {"subscribed": True, "duplicate": True, **_receipt_fields(request)}
+            return {**receipt, "duplicate": True}
         if len(self._entries) >= MAX_SUBSCRIPTIONS:
             return {"error": "subscription_limit"}
         self._entries[key] = Subscription(*key)
-        return {"subscribed": True, "duplicate": False, **_receipt_fields(request)}
+        return {**receipt, "duplicate": False}
 
     async def next(
         self,
@@ -265,7 +273,7 @@ def is_local_proxy_base(base: str) -> bool:
         return False
 
 
-async def send_local(arguments: dict[str, JsonValue]) -> dict[str, JsonValue]:
+async def send_local(arguments: dict[str, JsonValue], *, operation: str = "send") -> dict[str, JsonValue]:
     """Run the installed job CLI with its trusted local-origin option."""
     payload = json.dumps(arguments, ensure_ascii=True).encode("utf-8")
     command = [
@@ -274,7 +282,7 @@ async def send_local(arguments: dict[str, JsonValue]) -> dict[str, JsonValue]:
         str(ROOT / "scripts/omo_jobs.py"),
         "--local-origin",
         "tool",
-        "send",
+        operation,
     ]
 
     def run() -> dict[str, JsonValue]:

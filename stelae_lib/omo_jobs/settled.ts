@@ -3,11 +3,13 @@ import { Buffer } from "node:buffer";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
+import { terminalMetadata, type AssistantEvidence, type AssistantMetadata } from "./assistant_metadata.ts";
 import { registerFollowup } from "./followup_hook.ts";
 import { ProgressTail } from "./progress.ts";
 
+export type Branch = readonly unknown[];
 export type Context = {
-  readonly sessionManager: { getSessionId(): string; getBranch(): readonly unknown[] };
+  readonly sessionManager: { getSessionId(): string; getBranch(): Branch | PromiseLike<Branch> };
   cwd?: string;
   agentDir?: string;
   isIdle(): boolean;
@@ -25,16 +27,17 @@ export type Event = {
   readonly turnIndex?: number;
   readonly outcome?: string;
   readonly assistantMessageEvent?: { readonly type: string; readonly content?: string };
-  readonly message?: {
-    readonly role?: string;
-    readonly stopReason?: string;
+  readonly message?: AssistantEvidence & {
+    readonly customType?: string;
+    readonly details?: unknown;
     readonly content?: readonly { readonly type: string; readonly text?: string }[];
   };
 };
 export type Draft = { type: "custom_message"; customType: string; content: string; display: boolean;
   details: { stelae_send_id: string } };
+type HookResult = void | { entries: Draft[]; continue: true };
 export type API = {
-  on(name: string, handler: (event: Event, ctx: Context) => void | { entries: Draft[]; continue: true }): void;
+  on(name: string, handler: (event: Event, ctx: Context) => HookResult | Promise<HookResult>): void;
   sendMessage(message: Omit<Draft, "type">, options: { triggerTurn: true }): void;
   session?: {
     admissionGate(): { turn_epoch?: number; can_admit?: boolean };
@@ -73,6 +76,8 @@ export default function stelaeSettled(pi: API): void {
   let inputId: string | undefined;
   const progress = new ProgressTail();
   let terminalProgress: ProgressTail | undefined;
+  let executionMetadata: AssistantMetadata | undefined;
+  let metadataAttributable = true;
   let progressAttributable = true;
   let outcome = { text: "", clipped: false, failed: true };
   const activeSession = (ctx: Context) => !finished && !disabled && session !== undefined &&
@@ -80,7 +85,8 @@ export default function stelaeSettled(pi: API): void {
   const emit = (phase: Phase, text = "", failed = false, clipped = false) => {
     const event = { phase, token, pane_id: pane, session_id: session, input_id: inputId,
       initial_turn: initialTurn, text, failed, clipped,
-      progress_tail: phase === "settled" ? terminalProgress ?? progress : undefined };
+      progress_tail: phase === "settled" ? terminalProgress ?? progress : undefined,
+      metadata: phase === "settled" && !failed ? executionMetadata : undefined };
     const result = spawnSync(python, ["-E", script, "event", target, request], {
       env: process.env, input: JSON.stringify(event), timeout: 8000, stdio: ["pipe", "ignore", "ignore"],
     });
@@ -145,6 +151,12 @@ export default function stelaeSettled(pi: API): void {
       emit("progress", bounded(update.content).text);
     }
   });
+  pi.on("message_start", (event, ctx) => {
+    if (activeSession(ctx) && !terminalProgress && event.message?.role === "custom" &&
+        ["session_control_delivery", "stelae-followup"].includes(event.message.customType ?? "")) {
+      metadataAttributable = false;
+    }
+  });
   const onTurnEnd = (event: Event, ctx: Context) => {
     if (!activeSession(ctx) || activeTurn === undefined ||
         event.turnIndex !== activeTurn || event.message?.role !== "assistant") return;
@@ -160,6 +172,8 @@ export default function stelaeSettled(pi: API): void {
     outcome = { ...content, failed: !["stop", "length"].includes(event.message.stopReason ?? "") ||
       !content.text.trim() };
     terminalProgress = progress;
+    executionMetadata = metadataAttributable && progressAttributable && !outcome.failed
+      ? terminalMetadata(event.message) : undefined;
   };
   pi.on("agent_settled", (event, ctx) => {
     if (!activeSession(ctx) || initialTurn === undefined) return;

@@ -16,6 +16,8 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstra
 
 from .directories import ALIAS_PATTERN, DirectoryScope, directory, directory_scope, is_alias, profile, scope, state_root
 from . import progress
+from .lifecycle import Lifecycle
+from .metadata import AssistantMetadata, load_original
 
 MAX_BYTES: Final = 4096
 RESULT_BYTES: Final = 8192  # Match the native settled hook's terminal capture budget.
@@ -129,6 +131,8 @@ class Result(progress.WithProgress):
     title: NotRequired[str]
     output: NotRequired[str]
     truncated: NotRequired[bool]
+    lifecycle: NotRequired[Lifecycle]
+    metadata: NotRequired[AssistantMetadata]
 
 
 def private_dir(path: Path, *, create: bool = False) -> Path:
@@ -302,14 +306,19 @@ def result_in(conn: sqlite3.Connection, ticket: Ticket) -> Result:
     if row[0] == "complete":
         response["output"], clipped = visible(row[1] or "", RESULT_BYTES)
         response["truncated"] = bool(row[2]) or clipped
+        response.update(load_original(conn, ticket.request_id))
     return response
 
 
 def result(ticket: Ticket) -> Result:
     with mailbox(workspace(ticket.workspace), read_only=True) as conn:
         response = result_in(conn, ticket)
-        if isinstance(ticket, ResultQuery) and ticket.include_progress:
-            response.update(progress.load(conn, ticket.request_id))
+        if isinstance(ticket, ResultQuery):
+            from .lifecycle import snapshot
+
+            response["lifecycle"] = snapshot(conn, ticket.request_id)
+            if ticket.include_progress:
+                response.update(progress.load(conn, ticket.request_id))
         return response
 
 

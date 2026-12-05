@@ -8,15 +8,24 @@ existing tunnel.
 | --- | --- |
 | `omo_health` | Report whether the OmO and Herdr executables are available. Does not inspect accounts or credentials. |
 | `omo_send_brief` | Submit a brief, then start one worker if the direct-dispatch and workspace subscription requirements are met. An identical retry does not create another job. Reusing the ID with a changed brief or launch option is rejected. |
-| `omo_get_result` | Read a known job's status and up to 8 KiB of retained result text. |
+| `omo_get_result` | Read a known job's status, lifecycle, and up to 8 KiB of retained result text. |
 | `omo_wait` | Wait up to 90 seconds, returning early at completion. Returns a bounded batch of buffered messages and a cursor for the next wait. |
 | `omo_send_followup` | Address an authorized assignment and, when possible, reopen its saved session if its tab was closed. Returns a send ID and the state confirmed so far. |
 | `omo_get_followup_result` | Look up one follow-up by workspace, original request ID, and send ID without changing the original result. |
 | `omo_ack_completion` | Confirm that you received a specific completion event. Supply its envelope ID, request ID, and subscribed workspace. |
 
 Pass `"include_progress": true` to either result tool to read its settled
-`progress_tail`. Without the option the result shape is unchanged. There is
+`progress_tail`. Without the option the tail is omitted. There is
 no cursor or per-reader state: rereading either result returns the same tail.
+
+A completed reply may include `metadata.provider` from its correlated terminal
+result, with `metadata.model` only when that result supplies the response
+model identity. The configured model is not a fallback. Old receipts,
+failed turns, and results without safely attributable metadata omit it.
+When the correlated provider result includes a supported token
+total, it may appear as `metadata.usage.total_tokens`; this is not a billing
+receipt or an estimate. Follow-up metadata belongs to its exact send receipt
+and does not amend the original result.
 
 ## Install and activate
 
@@ -130,23 +139,105 @@ standing webhook subscription when Events are enabled; connecting to the
 HTTP listener on loopback does not change that policy.
 Identical retries never start a second worker.
 Remove the owner policy file to revert new submissions to queue-only.
-Jobs in the same project run one at a time. If a worker is busy, the next
-request stays queued; repeat that exact request after the active job finishes.
-If a launch is uncertain, look up the existing request. A ticket that has
-already been claimed will never launch again on retry.
+Jobs in the same project run one at a time. The submission receipt's
+`dispatch_retry` tells you what to do; `automatic_dispatch_retry: false`
+means Stelae does not drain queued jobs or retry submissions in the background.
+
+| `dispatch_retry` | Caller action |
+| --- | --- |
+| `owner_approval_required` | Wait for the owner to approve this exact ticket. Repeating the send is not approval. |
+| `exact_request_after_workspace_idle` | `workspace_busy`: repeat the original workspace, request ID, brief, and launch options after the active ticket is terminal. |
+| `exact_request_after_subscription` | Protected HTTP: establish the indicated standing Dot/Glyph subscription, then repeat the exact submission. Subscribing does not start it. |
+| `exact_request_after_error_resolved` | Resolve the reported dispatch prerequisite, then repeat the exact submission if it is still queued. |
+| `none` | No dispatch retry: the ticket was admitted or is no longer queued. If the launch is uncertain, look up the original ticket; never mint a new ID to retry it. |
+
+`approved` is a dispatch handoff receipt, not a worker reply. A claimed ticket
+will never launch again on retry.
 
 ### Subscribe from a local MCP session
 
 The shared catalog keeps the bare `omo_*` tool names. In the local stdio
-connector, call `omo_subscribe_completion` with the workspace
+connector with the native OmO bundle visible through a loopback proxy, call
+`omo_subscribe_completion` with the workspace
 and exact request ID, then call `omo_next_completion` to receive the
 `omo.job_finished` event. You can register before sending the brief, or
 subscribe to an already-settled job. For a follow-up, also pass its `send_id`
 when subscribing. A wait that times out leaves the subscription active.
 Subscriptions belong to the current local connection; after reconnecting,
-subscribe again. This is a tool-based receive path, so local agents don't
+subscribe again. The receipt has `completion_delivery: "poll_same_stdio_session"`
+and `automatic_dispatch_retry: false`: it registers the receive path only.
+This is a tool-based receive path, so local agents don't
 need a webhook or a native Events command. It does not create, replace, or
-acknowledge a Dot subscription.
+acknowledge a Dot subscription. These subscription tools are not advertised
+over protected HTTP, including HTTP on loopback.
+
+### Lifecycle and local controls
+
+`omo_get_result` and `omo_wait` return a `lifecycle` snapshot with separate
+dispatch and assistant stages. `dispatch_admitted` records the durable claim;
+`dispatch_handoff_acknowledged` means Herdr accepted the launch command
+(not that a model replied). Historic or headless jobs can have admission
+without a Herdr handoff receipt. `status: "complete"` remains the original
+assistant reply being durably available. Its `assistant_reply_recorded`
+milestone does not prove that a particular reader or Dot saw it; Dot still
+acknowledges the separate webhook envelope. Wait does not hold an already
+settled assistant reply open while audit reporting continues.
+
+Audit activity is **untracked** unless the local mailbox owner explicitly
+declares it. Use `python scripts/omo_jobs.py audit-report` with the same
+config/state homes as the job; pass one JSON object on stdin. Each record
+requires `workspace`, `request_id`, and a stable `audit_id` (8–64 letters,
+digits, `_`, or `-`, starting with a letter or digit). Use the exact same
+workspace selection that was used to declare the audit.
+
+| `action` | Other fields |
+| --- | --- |
+| `declare` | `kind`: `compliance`, `privacy`, `reliability`, `security`, or `verification` (for Lean and other verification work) |
+| `progress` | Strictly increasing integer `sequence`; `phase`: `queued`, `running`, or `reviewing` |
+| `finalize` | `outcome`: `blocked`, `failed`, or `passed` |
+
+For example, to declare an audit (not run it):
+
+```sh
+python scripts/omo_jobs.py audit-report <<'JSON'
+{"workspace":"~/work/project","request_id":"request-0001","audit_id":"external-audit-01","action":"declare","kind":"verification"}
+JSON
+```
+
+Reports record the local OS owner's assertion, not independent attestation.
+The CLI is not registered on either MCP transport. Exact-ticket reads expose
+the declarations, ordered progress, and immutable final receipts in
+`lifecycle.audits`; status shows `audit_tracking: "owner_reported"` once
+declared. At most eight audits per ticket and 32 progress records per audit
+are retained; exceeding a limit is refused rather than dropping old records.
+Finalization never edits the assistant reply and an identical final report
+returns the original receipt. No audit is inferred from replies, pane state,
+or file paths. No audit is executed, and audit reports do not produce Dot or
+Slack completion notifications.
+
+The local mailbox owner can run `cancel-queued WORKSPACE REQUEST_ID` or
+`interrupt-assistant WORKSPACE REQUEST_ID` with `scripts/omo_jobs.py`. The
+local stdio catalog exposes the same controls as `omo_cancel_queued` and
+`omo_interrupt_assistant`; stdio callers need
+`"allow_local_ticket_controls": true` in the owner-only dispatch policy. The
+tools are not installed on the shared HTTP catalog. They accept the workspace
+and exact request ID only, never a title, pane, command, or signal.
+
+Queued cancellation is atomic with dispatch claims. A successful receipt has
+`status: "cancelled"`, `admitted: true`, and `completed: true`; repeating it
+returns the same outcome with `duplicate: true`. It preserves the ticket and
+does not touch the workspace, pane, or any original or follow-up reply.
+An already-claimed ticket is refused. Assistant interruption currently fails
+closed with `verified_native_interrupt_unavailable` when a running assistant
+turn cannot be targeted through a verified native operation. A refusal is
+neither admission nor completion. Stelae does not fall back to pane closure,
+keystrokes, or process signals.
+
+OmO's `ExtensionContext.abort()` is session-scoped, not an
+expected-turn operation. In the TUI, the `user` path also restores queued
+messages to the editor; the `system` path stops active work and retry without
+a turn-scoped receipt. A verified worker and an observed turn alone cannot
+make either path an exact-ticket, assistant-only interruption.
 
 ### Follow up with a worker
 
@@ -163,6 +254,9 @@ installed CLI cannot list that TUI, it can use the same OmO admission API
 inside the exact, launch-attested worker instead; it does not retry a native
 command that might already have sent the message. `pending_boundary`,
 `pending_control`, `queued`, and `admitted` are not proof of application.
+Installed OmO runtimes that require a persistent file for native delivery
+can refuse `queue` or `steer` on a worker launched without transcript
+retention. Do not treat `not_confirmed` as a signal to resend automatically.
 Use the returned send ID to look up the receipt. Use a new retry key for each
 intentional send, including repeated identical messages; reuse that key only
 when retrying that same send. Omitting it makes every call a new send.
@@ -185,6 +279,18 @@ tab because it requires a live turn. A job launched before transcript
 retention cannot be reopened; Stelae will not replay its original brief.
 An uncertain tab creation is not automatically retried. Follow-ups left
 unconfirmed by a worker that closed are not automatically resent.
+
+The reply and follow-up hooks are loaded in each OmO worker process.
+Updating Stelae on disk does not reload a hook in an already-running worker.
+If an older worker reports a `getBranch()`/Promise error, first read the
+original and any follow-up receipts by exact ID. A committed receipt remains
+valid. A reply missing from the mailbox is not reconstructed from the pane
+or replayed by the fix. Leave an active worker alone; once its pane is
+confirmed gone, the named launcher normally releases an unfinished ticket,
+or the owner can use `clear-stale` if needed. A completed assignment can use
+the normal retained-session reopen path only if transcript retention was
+enabled and native verification succeeds. In all cases, do not resend an
+uncertain follow-up as a new send just to recover its receipt.
 
 ```sh
 python scripts/omo_jobs.py followup "$HOME/work/project" request-0001 \

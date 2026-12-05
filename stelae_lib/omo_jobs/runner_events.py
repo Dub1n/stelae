@@ -6,6 +6,7 @@ import json
 from collections.abc import Callable
 from typing import Final
 
+from . import metadata
 from .mailbox import RESULT_BYTES
 from .progress import Tail, extend
 from .wait import visible
@@ -23,6 +24,11 @@ class RunnerEvents:
         self.output = b""
         self.progress = Tail(blocks=[], gap=False, truncated=False)
         self.progress_tail: Tail | None = None
+        self._metadata: metadata.Capture | None = None
+
+    @property
+    def terminal_metadata(self) -> metadata.Capture | None:
+        return None if self.line or self.discarding else self._metadata
 
     def feed(self, chunk: bytes) -> None:
         parts = chunk.split(b"\n")
@@ -34,6 +40,7 @@ class RunnerEvents:
                     self.output = b""
                     self.progress = Tail(blocks=[], gap=True, truncated=False)
                     self.progress_tail = None
+                    self._metadata = None
                     self.discarding = True
                 else:
                     self.line.extend(part)
@@ -46,10 +53,12 @@ class RunnerEvents:
     def record(self, line: bytes) -> None:
         if len(line) > LINE_BYTES:
             self.output = b""
+            self._metadata = None
             return
         try:
             event = json.loads(line)
         except (ValueError, RecursionError):
+            self._metadata = None
             return
         if not isinstance(event, dict):
             return
@@ -65,6 +74,7 @@ class RunnerEvents:
             return
         self.output = b""
         self.progress_tail = None
+        self._metadata = None
         if message.get("stopReason") not in ("stop", "length", "toolUse"):
             return
         content = message.get("content")
@@ -79,6 +89,8 @@ class RunnerEvents:
             self.progress = Tail(blocks=[], gap=False, truncated=False)
         text = "\n".join(blocks)
         text, clipped = visible(text, RESULT_BYTES)
+        if text.strip() and message.get("stopReason") != "toolUse":
+            self._metadata = metadata.from_assistant(message)
         # Preserve the byte-based settle contract even if clipping split a codepoint.
         encoded = text.encode()
         self.output = encoded.ljust(RESULT_BYTES + 1, b" ") if clipped else encoded

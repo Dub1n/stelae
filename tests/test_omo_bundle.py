@@ -121,6 +121,7 @@ async def test_omo_bundle_install_enables_native_tools_without_editing_user_conf
         result = await session.call_tool("omo_send_brief", brief)
         assert not result.isError and result.structuredContent == {
             "status": "queued", "duplicate": False, "request_id": ticket["request_id"],
+            "dispatch_retry": "owner_approval_required", "automatic_dispatch_retry": False,
         }
         retry = await session.call_tool("omo_send_brief", brief)
         assert retry.structuredContent == result.structuredContent | {"duplicate": True}
@@ -153,6 +154,8 @@ async def test_assignment_titles_resolve_only_inside_the_workspace_and_exact_ids
     workspace = {"workspace": str(tmp_path)}
     first = {"request_id": "assignment-01", "title": "Y · Pollack two-sided rough AP"}
     second = {"request_id": "assignment-02", "title": first["request_id"]}
+    queued = {"status": "queued", "dispatch_retry": "owner_approval_required",
+              "automatic_dispatch_retry": False}
     async with custom_mcp(config, tmp_path) as session:
         async def call(tool_name: str, **fields: str | int) -> dict:
             response = await session.call_tool(tool_name, workspace | fields)
@@ -161,27 +164,28 @@ async def test_assignment_titles_resolve_only_inside_the_workspace_and_exact_ids
 
         for assignment in (first, second):
             receipt = await call("omo_send_brief", **assignment, brief="Review the test results.")
-            assert receipt == assignment | {"status": "queued", "duplicate": False}
+            assert receipt == assignment | queued | {"duplicate": False}
         retry = await call("omo_send_brief", request_id=first["request_id"], title="Do not rename",
                            brief="Review the test results.")
-        assert retry == first | {"status": "queued", "duplicate": True}
+        assert retry == first | queued | {"duplicate": True}
         for selector in (
             {"title": first["title"]}, {"title": first["request_id"]},
         ):
             status = await call("omo_get_result", **selector)
-            assert status == first | {"status": "queued"}
-        assert await call("omo_get_result", request_id=second["request_id"], title=first["title"]) == (
-            second | {"status": "queued"}
-        )
+            assert {key: status[key] for key in (*first, "status")} == first | {"status": "queued"}
+        selected = await call("omo_get_result", request_id=second["request_id"], title=first["title"])
+        assert {key: selected[key] for key in (*second, "status")} == second | {"status": "queued"}
         wait = await call("omo_wait", title=first["title"], timeout_seconds=0)
         assert (wait["title"], wait["request_id"], wait["status"]) == (first["title"], first["request_id"], "queued")
         assert await call("omo_get_result", request_id="unknown-01", title=first["title"]) == {"error": "unknown_request"}
         await call("omo_send_brief", workspace=str(other), request_id="other-job-01", title=first["title"],
                    brief="Separate workspace.")
-        assert await call("omo_get_result", title=first["title"]) == first | {"status": "queued"}
+        selected = await call("omo_get_result", title=first["title"])
+        assert {key: selected[key] for key in (*first, "status")} == first | {"status": "queued"}
         await call("omo_send_brief", request_id="assignment-03", title=first["title"], brief="Distinct assignment.")
         assert await call("omo_get_result", title=first["title"]) == {"error": "ambiguous_title"}
-        assert await call("omo_get_result", request_id=first["request_id"]) == first | {"status": "queued"}
+        selected = await call("omo_get_result", request_id=first["request_id"])
+        assert {key: selected[key] for key in (*first, "status")} == first | {"status": "queued"}
 
 
 @pytest.mark.anyio

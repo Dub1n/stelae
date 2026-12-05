@@ -10,7 +10,7 @@
     },
     {
       "name": "omo_send_brief",
-      "description": "Submit one exact OmO brief. With owner-configured direct dispatch the worker starts immediately; otherwise the request queues for local approval. Use an existing workspace path or configured alias and reuse the request ID on retry.",
+      "description": "Submit one exact OmO brief. A receipt tells you whether the ticket needs owner approval or an exact-ID retry; queued tickets are not automatically retried. Local stdio may offer omo_subscribe_completion; protected HTTP uses the standing Dot/Glyph completion subscription, not the stdio tool.",
       "command": "{{PYTHON}}",
       "args": ["-E", "{{STELAE_DIR}}/scripts/omo_jobs.py", "tool", "send"],
       "timeout": 25,
@@ -74,7 +74,7 @@
     },
     {
       "name": "omo_get_result",
-      "description": "Read status and the bounded result for one job in the workspace by exact request ID or unique title. Does not list jobs or start work.",
+      "description": "Read the bounded result and separate dispatch, assistant reply, and owner-reported audit lifecycle for one job by exact request ID or unique title. Complete means the assistant reply was recorded, not that an audit ran. Does not list jobs or start work.",
       "command": "{{PYTHON}}",
       "args": ["-E", "{{STELAE_DIR}}/scripts/omo_jobs.py", "tool", "result"],
       "timeout": 8,

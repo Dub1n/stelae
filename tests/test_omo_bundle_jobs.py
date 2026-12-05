@@ -60,6 +60,50 @@ def ticket(root: Path) -> jobs.Brief:
     return item
 
 
+def test_local_audit_reporting_is_independent_of_a_finished_assistant_reply(
+    ticket: jobs.Brief, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for variable in ("STELAE_OMO_JOB_HOME", "STELAE_OMO_JOB_STATE_HOME"):
+        monkeypatch.delenv(variable, raising=False)
+    script = Path(__file__).resolve().parents[1] / "scripts/omo_jobs.py"
+    exact = {"workspace": ticket.workspace, "request_id": ticket.request_id}
+
+    def cli(*args: str, **payload: str | int) -> dict:
+        result = subprocess.run(
+            [sys.executable, "-E", str(script), *args],
+            input=json.dumps(payload), text=True, capture_output=True, timeout=10,
+        )
+        return json.loads(result.stdout)
+
+    jobs.claim(ticket)
+    jobs.settle(ticket, b"The audit passed.")  # A reply's assertion is not an audit receipt.
+    initial = cli("tool", "result", **exact)
+    assert initial["status"] == "complete"
+    assert initial["lifecycle"]["assistant_reply"] == "recorded"
+    assert initial["lifecycle"]["audit_tracking"] == "untracked"
+
+    declaration = {"action": "declare", "audit_id": "offline-audit-01", "kind": "verification"}
+    assert cli("audit-report", **(exact | {"request_id": "unknown-01"}), **declaration) == {
+        "error": "unknown_request",
+    }
+    assert cli("audit-report", **exact, **declaration)["status"] == "recorded"
+    assert cli(
+        "audit-report", **exact, audit_id="offline-audit-01", action="progress", sequence=1, phase="reviewing",
+    )["status"] == "recorded"
+    current = cli("tool", "wait", **exact, timeout_seconds=0)
+    assert current["status"] == "complete"
+    assert current["lifecycle"]["audits"][0]["progress"] == [{"phase": "reviewing", "sequence": 1}]
+    assert "receipt" not in current["lifecycle"]["audits"][0]
+
+    final = {"action": "finalize", "audit_id": "offline-audit-01", "outcome": "blocked"}
+    receipt = cli("audit-report", **exact, **final)["receipt"]
+    assert cli("audit-report", **exact, **(final | {"outcome": "passed"})) == {"error": "audit_receipt_immutable"}
+    persisted = cli("tool", "result", **exact)
+    assert persisted["status"] == initial["status"] and persisted["output"] == initial["output"]
+    assert persisted["lifecycle"]["events"] == initial["lifecycle"]["events"]
+    assert persisted["lifecycle"]["audits"][0]["receipt"] == receipt
+
+
 @pytest.mark.parametrize("edits", [
     {"brief": " \n\t "}, {"brief": "x\0y"}, {"brief": "é" * 2049}, {"brief": "\ud800"},
     {"request_id": "bad-id"}, {"brief": 3}, {"argv": ["ignored"]}, {"model": "ignored"},

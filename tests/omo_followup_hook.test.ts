@@ -6,7 +6,7 @@ import { registerFollowup } from "../stelae_lib/omo_jobs/followup_hook.ts";
 import { ProgressTail } from "../stelae_lib/omo_jobs/progress.ts";
 import type { API, Context, Draft, Event } from "../stelae_lib/omo_jobs/settled.ts";
 
-test("boundary claim waits for persisted marker and distinguishes reset turn indexes", () => {
+test("boundary claim waits for persisted marker and distinguishes reset turn indexes", async () => {
   const target = mkdtempSync(join(tmpdir(), "stelae-boundary-fixture-"));
   const handlers = new Map<string, Parameters<API["on"]>[1]>();
   const branch: unknown[] = [];
@@ -35,29 +35,32 @@ test("boundary claim waits for persisted marker and distinguishes reset turn ind
   const emit = (name: string, event: Event = {}) => handlers.get(name)?.(event, ctx);
   const end = (turnIndex: number, stopReason: string, text: string) => emit("turn_end", {
     turnIndex, outcome: "completed",
-    message: { role: "assistant", stopReason, content: [{ type: "text", text }] },
+    message: { role: "assistant", stopReason, provider: "fixture-provider", responseModel: "fixture-actual",
+      content: [{ type: "text", text }] },
   });
   const persist = (result: void | { entries: Draft[]; continue: true }) => {
     expect(result?.continue).toBe(true);
     branch.push(...(result?.entries ?? []));
   };
   try {
-    emit("turn_start", { turnIndex: 0 });
-    expect(end(0, "stop", "original reply")).toBeUndefined();
+    await emit("turn_start", { turnIndex: 0 });
+    expect(await end(0, "stop", "original reply")).toBeUndefined();
     originalFinished = true;
-    emit("turn_start", { turnIndex: 0 });
-    persist(end(0, "toolUse", "unrelated before the first send applied"));
+    await emit("turn_start", { turnIndex: 0 });
+    persist(await end(0, "toolUse", "unrelated before the first send applied"));
     expect(events).toEqual([]);
-    emit("turn_start", { turnIndex: 1 });
-    persist(end(1, "stop", "first reply"));
-    emit("turn_start", { turnIndex: 0 });
-    expect(end(0, "stop", "second reply")).toBeUndefined();
+    await emit("turn_start", { turnIndex: 1 });
+    persist(await end(1, "stop", "first reply"));
+    await emit("turn_start", { turnIndex: 0 });
+    expect(await end(0, "stop", "second reply")).toBeUndefined();
     expect(events).toEqual([
       ["applied", { send_id: "first", turn_id: 2 }],
-      ["settled", { turn_id: 2, text: "first reply", clipped: false, failed: false,
+      ["settled", { send_id: "first", turn_id: 2, text: "first reply", clipped: false, failed: false,
+        metadata: { provider: "fixture-provider", model: "fixture-actual" },
         progress_tail: { blocks: [], gap: false, truncated: false } }],
       ["applied", { send_id: "second", turn_id: 3 }],
-      ["settled", { turn_id: 3, text: "second reply", clipped: false, failed: false,
+      ["settled", { send_id: "second", turn_id: 3, text: "second reply", clipped: false, failed: false,
+        metadata: { provider: "fixture-provider", model: "fixture-actual" },
         progress_tail: { blocks: [], gap: false, truncated: false } }],
     ]);
   } finally {
@@ -109,15 +112,24 @@ test("the idle wake starts a send only after the original settles", async () => 
   }
 });
 
-test("resume startup keeps the first receipt's persisted turn after an uncertain write", () => {
+test("resume waits for an asynchronous branch before claiming and preserves the turn on retry", async () => {
   const target = mkdtempSync(join(tmpdir(), "stelae-resume-fixture-"));
   const handlers = new Map<string, Parameters<API["on"]>[1]>();
   const branch: unknown[] = [];
+  const initialBranch = Promise.withResolvers<readonly unknown[]>();
+  let firstRead = true;
   const ctx: Context = {
     cwd: "/fixture/cwd",
     agentDir: "/fixture/agent",
     isIdle: () => true,
-    sessionManager: { getSessionId: () => "resumed-session", getBranch: () => branch },
+    sessionManager: {
+      getSessionId: () => "resumed-session",
+      getBranch: () => {
+        if (!firstRead) return Promise.resolve([...branch]);
+        firstRead = false;
+        return initialBranch.promise;
+      },
+    },
   };
   const events: Array<{ action: string; data?: Record<string, unknown> }> = [];
   let pending: { send_id: string; message: string } | undefined = {
@@ -152,7 +164,15 @@ test("resume startup keeps the first receipt's persisted turn after an uncertain
   });
   const emit = (name: string, event: Event = {}) => handlers.get(name)?.(event, ctx);
   try {
-    emit("session_start", { reason: "startup" });
+    const startup = emit("session_start", { reason: "startup" });
+    jest.advanceTimersByTime(50);
+    expect(events).toEqual([]);
+    expect(sent).toBeUndefined();
+    initialBranch.resolve([{
+      type: "custom_message", customType: "session_control_delivery", details: { delivery_id: "old-native" },
+    }]);
+    branch.push(...await initialBranch.promise);
+    await startup;
     jest.advanceTimersByTime(50);
     expect(sent).toEqual({
       customType: "stelae-followup", content: "continue the saved assignment", display: true,
@@ -161,16 +181,17 @@ test("resume startup keeps the first receipt's persisted turn after an uncertain
     branch.push({ type: "custom_message", customType: "stelae-followup", content: "continue the saved assignment",
       display: true,
       details: { stelae_send_id: "resumed-send" } } satisfies Draft);
-    emit("turn_start", { turnIndex: 0 });
-    emit("turn_end", { turnIndex: 0, outcome: "completed",
+    await emit("turn_start", { turnIndex: 0 });
+    await emit("turn_end", { turnIndex: 0, outcome: "completed",
       message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "resumed reply" }] } });
     expect(events.filter(({ action }) => ["ready", "applied", "settled"].includes(action))).toEqual([
       { action: "ready", data: { worker_pid: process.pid, cwd: "/fixture/cwd", agent_dir: "/fixture/agent" } },
       { action: "applied", data: { send_id: "resumed-send", turn_id: 42 } },
       { action: "applied", data: { send_id: "resumed-send", turn_id: 42 } },
-      { action: "settled", data: { turn_id: 42, text: "resumed reply", clipped: false, failed: false,
+      { action: "settled", data: { send_id: "resumed-send", turn_id: 42, text: "resumed reply", clipped: false, failed: false,
         progress_tail: { blocks: [], gap: false, truncated: false } } },
     ]);
+    expect(events.some(({ action }) => action === "native_settled")).toBe(false);
   } finally {
     emit("session_shutdown");
     jest.useRealTimers();
@@ -178,7 +199,7 @@ test("resume startup keeps the first receipt's persisted turn after an uncertain
   }
 });
 
-test("resume receiver stays disabled after its session identity changes", () => {
+test("resume receiver stays disabled after its session identity changes", async () => {
   const target = mkdtempSync(join(tmpdir(), "stelae-resume-session-fixture-"));
   const handlers = new Map<string, Parameters<API["on"]>[1]>();
   const branch: unknown[] = [];
@@ -204,11 +225,11 @@ test("resume receiver stays disabled after its session identity changes", () => 
   });
   const emit = (name: string, event: Event = {}) => handlers.get(name)?.(event, ctx);
   try {
-    emit("session_start", { reason: "startup" });
+    await emit("session_start", { reason: "startup" });
     sessionId = "different-session";
-    emit("turn_start", { turnIndex: 0 });
+    await emit("turn_start", { turnIndex: 0 });
     sessionId = "resumed-session";
-    emit("turn_start", { turnIndex: 0 });
+    await emit("turn_start", { turnIndex: 0 });
     expect(events).toEqual([
       { action: "ready", data: { worker_pid: process.pid, cwd: "/fixture/cwd", agent_dir: "/fixture/agent" } },
     ]);
@@ -242,12 +263,13 @@ test("a fast native reply is reconciled after its receipt without using message 
   });
   const emit = (name: string, event: Event = {}) => handlers.get(name)?.(event, ctx);
   try {
-    emit("turn_start", { turnIndex: 0 });
-    emit("turn_start", { turnIndex: 0 });
+    await emit("turn_start", { turnIndex: 0 });
+    await emit("turn_start", { turnIndex: 0 });
     branch.push({ type: "custom_message", customType: "session_control_delivery",
       details: { delivery_id: "native-id" } });
-    emit("turn_end", { turnIndex: 0, outcome: "completed",
-      message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "reply" }] } });
+    await emit("turn_end", { turnIndex: 0, outcome: "completed",
+      message: { role: "assistant", stopReason: "stop", provider: "fixture-provider", responseModel: "fixture-actual",
+        content: [{ type: "text", text: "reply" }] } });
     expect(observations).toHaveLength(1);
     receiptArrived = true;
     emit("agent_settled");

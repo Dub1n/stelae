@@ -279,7 +279,7 @@ def _headless(args: argparse.Namespace, ticket: Ticket) -> HeadlessResult:
         error = refusal.code
     except (OSError, sqlite3.Error, subprocess.TimeoutExpired):
         error = "local_operation_failed"
-    launch.finish(output, runner.progress_tail if output is not None else None)
+    launch.finish(output, runner.progress_tail, execution_metadata=runner.terminal_metadata)
     status: slack.Terminal = "complete" if output is not None else "failed"
     from .notification import notify
 

@@ -12,7 +12,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -36,8 +36,11 @@ def _job_home() -> None:
 def submit(brief: jobs.Brief, *, local_origin: bool = False) -> dict[str, object]:
     policy = load_dispatch_policy()
     receipt = jobs.submit(brief)
-    if policy is None or receipt["status"] != "queued":
-        return receipt
+    if receipt["status"] != "queued":
+        return {**receipt, "dispatch_retry": "none", "automatic_dispatch_retry": False}
+    if policy is None:
+        return {**receipt, "dispatch_retry": "owner_approval_required",
+                "automatic_dispatch_retry": False}
 
     from stelae_lib.omo_jobs.operator import launch_approved
 
@@ -47,7 +50,8 @@ def submit(brief: jobs.Brief, *, local_origin: bool = False) -> dict[str, object
             policy.launch_args(brief.workspace, brief.request_id), brief, payload, fingerprint,
             local_origin=local_origin,
         )
-        return receipt | launch
+        return {**receipt, **launch, "dispatch_retry": "none",
+                "automatic_dispatch_retry": False}
     except jobs.Refusal as error:
         current = jobs.result(brief)
         if error.code == "workspace_subscription_required" and current["status"] == "queued":
@@ -56,11 +60,19 @@ def submit(brief: jobs.Brief, *, local_origin: bool = False) -> dict[str, object
             return receipt | current | {
                 "error": error.code,
                 "subscription": {"name": EVENT_NAME, "arguments": {"scope": ALL_GLYPH_WORKSPACES}},
+                "dispatch_retry": "exact_request_after_subscription",
+                "automatic_dispatch_retry": False,
                 "next_action": "Set up the standing Glyph subscription from this Dot once, then retry this exact brief and request ID.",
             }
-        if current["status"] != "queued" and error.code in {"not_queued", "approval_mismatch"}:
-            return receipt | current
-        return receipt | current | {"error": error.code}
+        if current["status"] != "queued":
+            response = {**receipt, **current, "dispatch_retry": "none",
+                        "automatic_dispatch_retry": False}
+            if current["status"] == "running" and error.code not in {"not_queued", "approval_mismatch"}:
+                response["error"] = error.code
+            return response
+        return {**receipt, **current, "error": error.code, "automatic_dispatch_retry": False,
+                "dispatch_retry": ("exact_request_after_workspace_idle" if error.code == "workspace_busy"
+                                   else "exact_request_after_error_resolved")}
 
 
 def tool(operation: str, *, local_origin: bool = False) -> dict[str, object]:
@@ -71,6 +83,12 @@ def tool(operation: str, *, local_origin: bool = False) -> dict[str, object]:
         from stelae_lib.omo_jobs import events
 
         return events.ack_tool(raw)
+    if operation in {"cancel-queued", "interrupt-assistant"}:
+        if not local_origin:
+            raise jobs.Refusal("local_stdio_required")
+        from stelae_lib.omo_jobs.controls import control
+
+        return dict(control(jobs.Ticket.model_validate_json(raw), operation, via_stdio=True))
     if operation in {"followup", "followup-result"}:
         from stelae_lib.omo_jobs import followup
         from stelae_lib.omo_jobs.followup_ledger import Followup
@@ -115,7 +133,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--slack-channel", help="Channel ID for status-only completion notices")
     commands = parser.add_subparsers(dest="operation", required=True)
     custom = commands.add_parser("tool", help="Handle one native command tool request from stdin")
-    custom.add_argument("tool", choices=("health", "send", "result", "wait", "ack", "followup", "followup-result"))
+    custom.add_argument("tool", choices=("health", "send", "result", "wait", "ack", "followup", "followup-result",
+                                         "cancel-queued", "interrupt-assistant"))
+    commands.add_parser("audit-report", help="Record a local owner audit declaration, progress, or receipt from JSON stdin")
     follow = commands.add_parser("followup", help="Send to an exact approved job's live OmO session")
     follow.add_argument("workspace")
     follow.add_argument("request_id")
@@ -148,6 +168,8 @@ def parse_args() -> argparse.Namespace:
         "event": "Receive a correlated event from a running approved job",
         "followup-worker": "Receive a private follow-up event from an approved job",
         "clear-stale": "Clear an exact job only after its Herdr pane is confirmed gone",
+        "cancel-queued": "Cancel an exact queued ticket as the local mailbox owner",
+        "interrupt-assistant": "Request interruption for an exact ticket; refuses without safe native targeting",
     }.items():
         command = commands.add_parser(name, help=help_text)
         command.add_argument("workspace")
@@ -164,6 +186,23 @@ def main() -> int:
     try:
         if args.operation == "tool":
             response = tool(args.tool, local_origin=args.local_origin)
+        elif args.operation == "audit-report":
+            from stelae_lib.omo_jobs import audit
+
+            raw = sys.stdin.buffer.read(8193)
+            if len(raw) > 8192:
+                raise jobs.Refusal("invalid_arguments")
+            report = TypeAdapter(audit.AuditReport).validate_json(raw)
+            with jobs.mailbox(jobs.workspace(report.workspace)) as conn:
+                if not conn.execute("SELECT 1 FROM jobs WHERE request_id=?", (report.request_id,)).fetchone():
+                    raise jobs.Refusal("unknown_request")
+                recorded = audit.report(conn, report)
+                response = {"status": "recorded", "request_id": report.request_id,
+                            "action": report.action, "audit_id": report.audit_id}
+                if isinstance(recorded, bool):
+                    response["duplicate"] = not recorded
+                if isinstance(recorded, dict):
+                    response["receipt"] = recorded
         elif args.operation in {"followup", "followup-result"}:
             from stelae_lib.omo_jobs import followup
             from stelae_lib.omo_jobs.followup_ledger import Followup
@@ -199,6 +238,11 @@ def main() -> int:
             from stelae_lib.omo_jobs.herdr import clear_stale
 
             response = clear_stale(jobs.Ticket(workspace=args.workspace, request_id=args.request_id))
+        elif args.operation in {"cancel-queued", "interrupt-assistant"}:
+            from stelae_lib.omo_jobs.controls import control
+
+            response = control(jobs.Ticket(workspace=args.workspace, request_id=args.request_id),
+                               args.operation, via_stdio=False)
         elif args.operation == "followup-worker":
             from stelae_lib.omo_jobs.followup_worker import handle
 
@@ -207,6 +251,8 @@ def main() -> int:
             from stelae_lib.omo_jobs.operator import run
 
             response = run(args)
+            if args.operation == "approve":
+                response = {**response, "dispatch_retry": "none", "automatic_dispatch_retry": False}
     except jobs.Refusal as error:
         response = {"error": error.code}
     except ValidationError:
